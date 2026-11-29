@@ -493,6 +493,8 @@ static uint64_t Offset(File& f, uint32_t off) {
     return o >= 0 ? uint64_t(o) : f.pos;
 }
 
+std::function<void(const std::string&, uint64_t, uint8_t*, uint32_t)> g_read_patch;
+
 static uint32_t TransferNow(const Args& a, bool write, uint32_t pages);
 
 // pages is the FILE_SEGMENT_ELEMENT array for scatter and gather, 0 for one buffer. On a handle opened for
@@ -524,6 +526,7 @@ static uint32_t TransferNow(const Args& a, bool write, uint32_t pages) {
         size_t done = f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk)
                       : write  ? std::fwrite(HostPtr(at), 1, chunk, f->fp)
                                : std::fread(HostPtr(at), 1, chunk, f->fp);
+        if (!write && done && g_read_patch) g_read_patch(f->xbox, pos + n, static_cast<uint8_t*>(HostPtr(at)), uint32_t(done));
         n += uint32_t(done);
         if (done < chunk) break;
     }

@@ -384,6 +384,8 @@ void VerticalBlank(X86Context& ctx) {
     using clock = std::chrono::steady_clock;
     uint32_t info = mem::AllocSystem(12), shown = 0;
     auto next = clock::now();
+    d3d::g_blank_count.store(Dev(XDK_CDevice_VBlankCount));
+    d3d::g_blanking = true;
     for (;;) {
         next = std::max(next + std::chrono::microseconds(16667), clock::now());
         std::this_thread::sleep_until(next);
@@ -406,6 +408,8 @@ void VerticalBlank(X86Context& ctx) {
             CallGuest(ctx, callback, {info});
         }
         shown = swaps;
+        d3d::g_blank_count.store(count);
+        d3d::g_blank_count.notify_all();
         // the title clears the event in its own memory before a wait, which the host object does not see
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         ResetEvent(*event);
@@ -1489,6 +1493,14 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     // XDK 5849) write it there themselves and never call SetIndices, and the console's draw reads it from the device
     if (XDK_CDevice_BaseVertex != 0xFFFFFFFFu) g_state.base_vertex = Dev(kDevBaseVertex);
     PushedArraysDraw pushed;
+    if (d3d::g_indexed_draw_hook && g_state.vs && a[2]) {
+        const auto& in = g_state.vs->inputs[1];
+        if (in.stream >= 0 && g_state.streams[size_t(in.stream)].vb) {
+            const auto& st = g_state.streams[size_t(in.stream)];
+            d3d::g_indexed_draw_hook(a[1], a[2], mem::VirtualFromPhysical(R32(st.vb + 4)) + in.offset +
+                                                     uint32_t(g_state.base_vertex) * st.stride, st.stride);
+        }
+    }
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
 }

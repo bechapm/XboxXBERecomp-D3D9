@@ -190,6 +190,9 @@ std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle);  //
 bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out);  // from a host folder or the disc image
 // part of one, from any thread: the count read, short at its end, 0 when missing. For a game's own archives
 uint32_t ReadGameFileAt(const std::string& xbox_path, uint64_t pos, void* out, uint32_t len);
+// a game's changes to what a title's read brings in: the file (its Xbox path), where in it the bytes came from and the
+// bytes; set before boot
+extern std::function<void(const std::string& xbox_path, uint64_t pos, uint8_t* bytes, uint32_t n)> g_read_patch;
 
 // boot
 bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::string& game_dir, const std::string& data_dir);

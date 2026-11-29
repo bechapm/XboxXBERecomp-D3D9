@@ -1428,11 +1428,12 @@ STREAM(GetInfo, 2) {
     return 0;
 }
 STREAM(GetStatus, 2) {
-    // DSSTREAMSTATUS: READY (XMEDIASTATUS_ACCEPT_INPUT) in bit 0, PLAYING 0x10000 and PAUSED 0x20000 above it.
+    // DSSTREAMSTATUS: READY (XMEDIASTATUS_ACCEPT_INPUT) in bit 0, PLAYING 0x10000, PAUSED 0x20000, STARVED 0x40000.
     // TimeSplitters 2 lifts its story intro's fade once its music tests (status & 0x30000) == 0x10000
     uint32_t status = v.packets.size() < v.max_packets ? 1u : 0u;
     if (v.paused) status |= 0x20000;
     else if (!v.packets.empty()) status |= 0x10000;
+    else if (v.active) status |= 0x40000;  // STARVED: started, and its packets have run out
     W32(a[1], status);
     return 0;
 }
