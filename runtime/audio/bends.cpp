@@ -129,6 +129,8 @@ bool Level::Clear(const Vec& from, const Vec& to, End start, End end) const {
 // sounds like)
 constexpr float kSoft = 0.6f;
 constexpr float kBand[3] = {400, 2500, 10000};  // Hz
+// and no more than this, dB: further round, the rooms on the way fill in what an edge in the open would take
+constexpr float kMostLoss[3] = {5, 8, 12};
 constexpr float kOut[] = {0.25f, 0.6f, 1.2f, 2.4f, 4.8f, 8.0f};
 constexpr int kRays = 96;        // all round, from the listener and from the sound
 constexpr float kReach = 40;     // metres, of those rays
@@ -315,7 +317,7 @@ Heard Look(const Level& level, const Vec& ear, const Vec& sound) {
     }
     for (int b = 0; out.bend.found && b < 3; b++) {
         float half_waves = 2 * std::max(out.bend.length - straight, 0.0f) * kBand[b] / 343;
-        out.bend.keeps[b] = std::pow(10.0f, -kSoft * 10 * std::log10(3 + 20 * half_waves) / 20);
+        out.bend.keeps[b] = std::pow(10.0f, -std::min(kSoft * 10 * std::log10(3 + 20 * half_waves), kMostLoss[b]) / 20);
     }
     return out;
 }
