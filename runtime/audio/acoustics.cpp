@@ -147,6 +147,39 @@ void ToLevel(const float in[3], float out[3]) {
     for (int i = 0; i < 3; i++) out[i] = g_origin[i] + in[0] * g_axes[i] + in[1] * g_axes[3 + i] + in[2] * g_axes[6 + i];
 }
 
+// The bass goes round the head's filter to both ears alike. A real head takes nothing from it: under a few hundred Hz a
+// wave is far longer than a head is wide. The head's measured filters do: under 120 Hz they are 2 dB short of a sound
+// ahead and up to 3.6 dB short in the very ear a sound at the side faces, and for a sound nearer than kHeadNear, where
+// Steam Audio blends the filter with the plain sound, the two cancel: 13 dB short at 50 Hz and 7 at 100 (measured with an
+// impulse, 27 Dec 2026, after a player's report that the mix was missing low end; the player's own gun is that near). A
+// fourth order Linkwitz-Riley pair parts the two, and the bass is held back to meet the filter's output in step: with
+// kBassLater every direction and distance is within 1.6 dB of whole under the split, 0.7 dB rms
+constexpr double kBassSplit = 250;         // Hz
+constexpr uint32_t kBassLater = 120;       // samples
+struct Bass {
+    double low[2][2] = {}, high[2][2] = {};  // two second order sections each
+    float late[kBassLater] = {};
+    uint32_t at = 0;
+    void Split(float x, float& deep, float& rest) {
+        static const double k = std::tan(3.14159265358979 * kBassSplit / 48000), n = 1 / (1 + 1.41421356237310 * k + k * k);
+        static const double a1 = 2 * (k * k - 1) * n, a2 = (1 - 1.41421356237310 * k + k * k) * n;
+        auto run = [](double in, double* z, double b0, double b1) {
+            double y = b0 * in + z[0];
+            z[0] = b1 * in - a1 * y + z[1];
+            z[1] = b0 * in - a2 * y;
+            return y;
+        };
+        double l = x, h = x;
+        for (int s = 0; s < 2; s++) {
+            l = run(l, low[s], k * k * n, 2 * k * k * n);
+            h = run(h, high[s], n, -2 * n);
+        }
+        rest = float(h);
+        deep = late[at];
+        late[at] = float(l);
+        at = (at + 1) % kBassLater;
+    }
+};
 // Headphones (Ears). The head is Steam Audio's own, made by the thread when headphones are first asked for; each sound's
 // filter is made, run and let go under g_ears_mutex, by the mixer's thread but for Forget
 constexpr uint32_t kFrame = 480;        // frames in a block: 10 ms, what the output asks for
@@ -160,6 +193,7 @@ std::atomic<float> g_scale{1.0f};  // metres in one unit, as g_meters, for the m
 struct Ear {
     IPLBinauralEffect effect = nullptr;
     int64_t used = 0;
+    Bass bass;
 };
 std::mutex g_ears_mutex;
 std::unordered_map<uint64_t, Ear> g_ears;  // by sound and image
@@ -1544,6 +1578,7 @@ bool Ears(uint32_t sound, uint32_t image, const float d[3], const float* in, flo
         }
     } else if (now - ear.used > kEarRestMs) {
         g_ipl.iplBinauralEffectReset(ear.effect);
+        ear.bass = Bass{};
     }
     ear.used = now;
     float length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -1553,11 +1588,17 @@ bool Ears(uint32_t sound, uint32_t image, const float d[3], const float* in, flo
     params.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
     params.spatialBlend = std::isfinite(length) ? std::clamp(length * float(g_scale) / kHeadNear, 0.0f, 1.0f) : 0.0f;
     params.hrtf = hrtf;
-    float* source = const_cast<float*>(in);
+    float deep[kFrame], rest[kFrame];
+    for (uint32_t i = 0; i < kFrame; i++) ear.bass.Split(in[i], deep[i], rest[i]);
+    float* source = rest;
     float* ears[2] = {left, right};
     IPLAudioBuffer from{1, IPLint32(frames), &source};
     IPLAudioBuffer to{2, IPLint32(frames), ears};
     g_ipl.iplBinauralEffectApply(ear.effect, &params, &from, &to);
+    for (uint32_t i = 0; i < kFrame; i++) {
+        left[i] += deep[i];
+        right[i] += deep[i];
+    }
     if (now - g_ears_swept > kEarStaleMs) {
         g_ears_swept = now;
         for (auto it = g_ears.begin(); it != g_ears.end();) {
