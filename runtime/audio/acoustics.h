@@ -86,7 +86,7 @@ bool Headphones();  // on, and the head is ready
 // The mixer, a block of a mono sound (480 frames at 48 kHz) that is `d` from the listener in the listener's own space (x
 // right, y up, z ahead, the game's units): its left and right ear. Within half a metre it moves into the head, heard
 // less and less from a direction, as a player's own gun is. `image` tells a sound's hearings apart: 0 the sound itself, 1
-// its way round (Way). false: no head, and the mixer places it as it always has
+// its bounces (Way). false: no head, and the mixer places it as it always has
 bool Ears(uint32_t sound, uint32_t image, const float d[3], const float* in, float* left, float* right, uint32_t frames);
 
 // The mixer, for a 3D sound at `pos` heard at `listener` (the game's units): its gain in the low, middle and high band,
@@ -95,14 +95,13 @@ bool Ears(uint32_t sound, uint32_t image, const float d[3], const float* in, flo
 bool Gains(uint32_t sound, const float pos[3], const float listener[3], float out[3]);
 void Forget(uint32_t sound);  // the sound is gone
 
-// The way round. A sound the walls block is also heard by the shortest way round them, through a doorway or round a
-// corner, from where that way reaches the listener: quieter by its length and duller by its bends. The ways are Steam
-// Audio's baked paths between points it is given all over the level's floors, worked out in a few seconds after each
-// SetScene on a thread of their own (until then, and for a level with no floors, sounds are only muffled). On with the
-// acoustics unless switched off (the settings file's acoustics_paths; XBE_ACOUSTICS_PATHS 0 or 1 overrides)
+// The bounces. What the walls take from a sound is heard again off the level's surfaces, traced for each hidden sound along
+// paths that lose at every bounce what the surface absorbs (audio/bounces.h). It comes from where most of it does, never as
+// loud as the sound unblocked. On with the acoustics unless switched off (the settings file's acoustics_paths;
+// XBE_ACOUSTICS_PATHS 0 or 1 overrides)
 void SetPaths(bool on);
-// The mixer, for a mono 3D sound it has asked Gains about: where the sound seems to come from by its way round, in the
-// space its position was given in and as far off as the way is long, and how much of each band arrives that way next
+// The mixer, for a mono 3D sound it has asked Gains about: where most of the sound's bounces come from, in the
+// space its position was given in and as far off as the sound, and how much of each band arrives that way next
 // to what a sound that far off in the open would give (nothing while the sound is in plain view). false: no way
 bool Way(uint32_t sound, float pos[3], float gain[3]);
 
@@ -154,7 +153,7 @@ int Far(float pos[kFar][3], float open[kFar], float& reach);  // the mixer: the 
 // report, 14 Nov 2026: the announcer over a door heard from anywhere). A game gives the sounds that are announcements,
 // by their keys (xdk/dsound.cpp, SampleKey), and the level's speakers, points in the level; while it has both, such a
 // sound played with no place is heard from the kSpeakers speakers nearest the listener instead, each as a 3D sound:
-// full within `within` (the sounds' units), halved with each doubling past, through the walls and by the way round,
+// full within `within` (the sounds' units), halved with each doubling past, through the walls and off them,
 // answered by the room. n 0: they play as the title made them
 constexpr int kSpeakers = 4;
 constexpr uint32_t kSpeakerSound = 0xFFFFFFE0u;  // the places' ids among the sounds, kSpeakerSound + group * kSpeakers + k
@@ -188,13 +187,12 @@ struct Status {
     bool on = false;      // switched on
     bool heard = false;   // on, and not in the off half of Alternate
     uint32_t sounds = 0, blocked = 0;  // 3D sounds playing, and those more than half blocked
-    uint32_t ways = 0;                 // of those, the ones also heard by a way round
-    uint32_t probes = 0;               // the points the ways run between; 0: none worked out (yet)
+    uint32_t ways = 0;                 // of those, the ones also heard off the level's surfaces
     bool room = false;                 // the room round the listener is traced and heard (SetRoom)
     float room_ms = 0;                 // how long its last trace took
     float test = -1;                   // the test sound's middle band heard, 0 to 1; -1: none
     bool test_placed = false;
-    bool test_way = false;             // the test sound is also heard by a way round
+    bool test_way = false;             // the test sound is also heard off the level's surfaces
 };
 Status Now();
 // the 3D sounds mixed in the last fifth of a second, where they are in the level (as the rays see them, raise and

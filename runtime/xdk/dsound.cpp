@@ -130,7 +130,7 @@ struct Gains {
     float bin[kRows][kBins];
 };
 
-// A mono 3D sound's second hearing, by its way round the walls (audio/acoustics.h, Way): the last block's level in each
+// A mono 3D sound's second hearing, off the level's surfaces (audio/acoustics.h, Way): the last block's level in each
 // band, and the two low passes that split the sound into them
 struct Detour {
     float band[3] = {0, 0, 0};
@@ -172,7 +172,7 @@ struct Voice {
     float ear[kEarLength] = {};
     uint32_t ear_pos = 0;
     bool head = false;  // the last block's ears came from the head's filter (audio/acoustics.h, Ears)
-    Detour way;         // its second hearing, by the way round the walls (audio/acoustics.h, Way)
+    Detour way;         // its second hearing, off the level's surfaces (audio/acoustics.h, Way)
     float send = 0;     // the last block's level to the room round the listener (audio/acoustics.h, Room)
     // sound through the level (audio/acoustics.h): the last block's low, middle and high gains, and each channel's
     // low passes that split it into those bands and its deep part's level (Muffled)
@@ -773,7 +773,7 @@ void AddAnswer(Duck& duck, const float* bins, const float* left, const float* ri
     duck.gain = to;
 }
 
-// A mono 3D sound heard a second time, by its way round the walls: `dry` (the sound before the walls dulled it) comes
+// A mono 3D sound heard a second time, off the level's surfaces: `dry` (the sound before the walls dulled it) comes
 // from where the way reaches the listener, at `level` times the bands the way leaves, the level of a sound as far off as
 // the way is long next to the sound's own. Added to its two ears, which the head's filter makes on headphones and a pan
 // otherwise. `gain` is zero once the way is gone: the block fades it out
@@ -859,7 +859,7 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
     // the block's rows are read first and mixed after, the head's filter between: the output thread alone renders
     static std::vector<float> rows;
     rows.assign(size_t(frames) * kRows, 0.0f);
-    // its way round the walls, a second hearing of the sound as it was before they dulled it
+    // its bounces off the level, a second hearing of the sound as it was before they dulled it
     float way_from[3] = {}, way_gain[3] = {0, 0, 0};
     bool way = ears && through && audio::acoustics::Way(v.obj, way_from, way_gain);
     bool detour = way || v.way.band[0] != 0 || v.way.band[1] != 0 || v.way.band[2] != 0;
@@ -933,7 +933,7 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
     } else if (detour) {
         v.way = Detour{};  // the sound ended: its next play starts without the last one's way
     }
-    // The room hears it too: what the walls left of it and what its way round brings, each as loud as it is heard.
+    // The room hears it too: what the walls left of it and what its bounces bring, each as loud as it is heard.
     // (Sent louder than heard, at the root of its distance's level as a real room's even reverberation would have
     // it, a level's many far sounds raised the whole mix 8 dB, 10 Nov 2026)
     float send = ears && audio::acoustics::Room() ? OwnLevel(v) : 0.0f;
@@ -996,13 +996,13 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
 // through the walls as any 3D voice
 // A mono sound the mixer itself places at a point in the level (the test sound, a title's announcement from its
 // speakers): panned by its direction, full within `within` and halved with each doubling past, heard through the walls
-// and by its way round as any 3D voice, sent to the room, and through the head's filter on headphones. Its state
+// and off the level's surfaces as any 3D voice, sent to the room, and through the head's filter on headphones. Its state
 struct Placed {
     float split[4] = {};
     float band[3] = {1, 1, 1};
     float left = 0, right = 0;
     float head = 0;  // how much of it the head's filter places (headphones), ramped as its levels are
-    Detour way;      // its way round the walls
+    Detour way;      // its bounces
 };
 
 // `dry`, frames of mono, from `pos` (the sounds' space) as the sound `id` among the acoustics' sounds, `gain` times as
@@ -1027,7 +1027,7 @@ void MixPlaced(Placed& st, uint32_t id, const float pos[3], float within, float 
         for (int b = 0; b < 3; b++) st.band[b] += band_step[b];
         mono[i] = Muffled(dry[i], st.split, st.band, 1 - st.way.band[0]);
     }
-    // its way round the walls, as a voice's: made as two ears at the level of a sound that far off, added below
+    // its bounces, as a voice's: made as two ears at the level of a sound that far off, added below
     float way_from[3] = {}, way_gain[3] = {0, 0, 0};
     bool way = audio::acoustics::Way(id, way_from, way_gain);
     bool detour = way || st.way.band[0] != 0 || st.way.band[1] != 0 || st.way.band[2] != 0;
