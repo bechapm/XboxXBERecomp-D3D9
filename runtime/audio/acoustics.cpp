@@ -151,7 +151,7 @@ void ToLevel(const float in[3], float out[3]) {
 // wave is far longer than a head is wide. The head's measured filters do: under 120 Hz they are 2 dB short of a sound
 // ahead and up to 3.6 dB short in the very ear a sound at the side faces, and for a sound nearer than kHeadNear, where
 // Steam Audio blends the filter with the plain sound, the two cancel: 13 dB short at 50 Hz and 7 at 100 (measured with an
-// impulse, 27 Dec 2026, after a player's report that the mix was missing low end; the player's own gun is that near). A
+// impulse, 27 Dec 2026, after a player's report that the mix was missing low end). A
 // fourth order Linkwitz-Riley pair parts the two, and the bass is held back to meet the filter's output in step: with
 // kBassLater every direction and distance is within 1.6 dB of whole under the split, 0.7 dB rms
 constexpr double kBassSplit = 250;         // Hz
