@@ -166,6 +166,12 @@ void SetSpeakers(const uint32_t* keys, size_t keys_n, const float (*points)[3], 
 constexpr int kRelays = 4;
 void SetRelay(int group, const uint32_t* keys, size_t keys_n, const float (*points)[3], size_t n, float within, bool carries);
 int Announced(uint32_t key);  // the mixer: the key's group + 1 while it has places to be heard from, else 0
+// Any thread: one flat sound of the title's, by its DirectSound buffer, heard from `pos` in the level as a sound made there,
+// whole within `within` metres. Given again as the place moves; null, or a sound ended and its buffer used again without
+// it, flat. For a title that starts a machine's sound with no place while its code holds the machine
+void PlaceVoice(uint32_t voice, const float pos[3], float within);
+void ForgetPlaces();  // every one of them
+bool VoicePlace(uint32_t voice, float pos[3], float& within);  // the mixer: in the sounds' space; false: none
 int Speakers(int group, float pos[kSpeakers][3], float& within, bool& carries);  // the mixer: the nearest, in the sounds' space
 
 // Hearing it work (a game's developer tools). A test sound left where the listener's space is now (the game's eye),

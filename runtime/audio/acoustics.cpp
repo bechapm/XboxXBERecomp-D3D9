@@ -1891,10 +1891,16 @@ bool RoomAnswer(const float* send, const float front[3], const float top[3], flo
     return true;
 }
 
+struct VoiceAt {
+    float at[3], within;
+};
+std::unordered_map<uint32_t, VoiceAt> g_voice_at;  // under g_mutex (PlaceVoice)
+
 void Forget(uint32_t id) {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_sounds.erase(id);
+        g_voice_at.erase(id);
     }
     std::lock_guard<std::mutex> lock(g_ears_mutex);
     for (uint64_t image = 0; image < 2; image++) {
@@ -1999,6 +2005,33 @@ int Speakers(int group, float pos[kSpeakers][3], float& within, bool& carries) {
     within = r.within;
     carries = r.carries;
     return n;
+}
+
+void PlaceVoice(uint32_t voice, const float pos[3], float within) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!pos) {
+        g_voice_at.erase(voice);
+        return;
+    }
+    g_voice_at[voice] = {{pos[0], pos[1], pos[2]}, std::max(within, 0.1f)};
+}
+
+void ForgetPlaces() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_voice_at.clear();
+}
+
+bool VoicePlace(uint32_t voice, float pos[3], float& within) {
+    if (!g_on) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto it = g_voice_at.find(voice);
+    if (it == g_voice_at.end()) return false;
+    // the level's point taken back into the sounds' space, as TestSound does
+    const float* at = it->second.at;
+    float d[3] = {at[0] - g_origin[0], at[1] - g_origin[1], at[2] - g_origin[2]};
+    for (int i = 0; i < 3; i++) pos[i] = d[0] * g_axes[i * 3] + d[1] * g_axes[i * 3 + 1] + d[2] * g_axes[i * 3 + 2];
+    within = it->second.within;
+    return true;
 }
 
 void PlaceTestSound() {

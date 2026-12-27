@@ -818,6 +818,12 @@ void MixDetour(Detour& way, uint32_t sound, const float from[3], const float gai
 // an announcement's sound this block, kept by MixVoice for MixSpeakers (one at a time; the output thread alone)
 std::vector<float> g_speaker_dry[audio::acoustics::kRelays];
 bool g_speaker_fed[audio::acoustics::kRelays] = {};
+// the flat voices with a place of their own this block (audio/acoustics.h, PlaceVoice), kept the same way for MixOwnPlaces
+struct OwnPlace {
+    float pos[3], within;
+    std::vector<float> dry;
+};
+std::map<uint32_t, OwnPlace> g_own_places;
 
 // adds the voice to the bins, frames of kBins interleaved, its levels ramped across the block
 void MixVoice(Voice& v, float* bins, uint32_t frames) {
@@ -942,7 +948,15 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
     v.send = got ? send : 0.0f;
     // an announcement with no place, while the game has speakers for it: kept for them (MixSpeakers), not played flat.
     // Its channels as one, at the voice's own level
-    if (int group = at.on ? 0 : audio::acoustics::Announced(v.key); group) {
+    OwnPlace own_place;
+    if (got && !at.on && audio::acoustics::VoicePlace(v.obj, own_place.pos, own_place.within)) {
+        float own = OwnLevel(v) / float(std::max<uint32_t>(channels, 1));
+        own_place.dry.assign(frames, 0.0f);
+        for (uint32_t i = 0; i < got; i++)
+            for (uint32_t c = 0; c < channels; c++) own_place.dry[i] += rows[size_t(i) * kRows + c] * own;
+        g_own_places[v.obj] = std::move(own_place);
+        got = 0;
+    } else if (int group = at.on ? 0 : audio::acoustics::Announced(v.key); group) {
         std::vector<float>& kept = g_speaker_dry[group - 1];
         float own = OwnLevel(v) / float(std::max<uint32_t>(channels, 1));
         if (!g_speaker_fed[group - 1]) kept.assign(frames, 0.0f);  // the block's first; a second is added to it
@@ -1123,6 +1137,15 @@ void MixSpeakers(float* bins, uint32_t frames) {
     }
 }
 
+// the flat voices with a place of their own, each as loud within its range as it was flat, with no floor behind walls
+void MixOwnPlaces(float* bins, uint32_t frames) {
+    static std::map<uint32_t, Placed> s_states;
+    for (auto it = s_states.begin(); it != s_states.end();) it = g_own_places.count(it->first) ? std::next(it) : s_states.erase(it);
+    for (auto& [obj, p] : g_own_places)
+        MixPlaced(s_states[obj], obj, p.pos, p.within, kSpeakerGain, nullptr, p.dry.data(), bins, frames);
+    g_own_places.clear();
+}
+
 // A game's own sounds (audio/sounds.h) are voices like the title's, under ids no guest object has. One that has played
 // to its end, or was stopped, is let go here
 constexpr uint32_t kHostFirst = 0xFE000000u, kHostCount = 0x01000000u;
@@ -1213,6 +1236,7 @@ void Render(float* out, uint32_t frames) {
     EndHostVoices();
     MixFar(bins.data(), frames);
     MixSpeakers(bins.data(), frames);
+    MixOwnPlaces(bins.data(), frames);
     MixTest(bins.data(), frames);
     // XBE_ACOUSTICS_LOG: where in the chain the mix is, once a second (a nave fell silent with its room on, 11 Nov 2026)
     static const bool s_trace = [] {
