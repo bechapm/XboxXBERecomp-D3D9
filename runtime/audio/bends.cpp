@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace audio::bends {
 namespace {
@@ -115,22 +116,58 @@ bool Level::Clear(const Vec& from, const Vec& to) const {
     return length <= 2 * kSkin || !Hit(from, Unit(d), length - kSkin, at);
 }
 
-// The edge is looked for beside the straight line: from where the line first meets a wall, from where it last leaves
-// one and from half way between, out in eight directions until a point is seen from both ends, then back to the nearest
-// such point. What an edge takes is Maekawa's: 10 log(3 + 20 N) dB, N the detour in half waves, and kSoft of that is
-// taken, as with the ways round (Steam Audio's own loss at a bend was more than a doorway sounds like)
+// The way round one edge is looked for beside the straight line first: from where the line first meets a wall, from where
+// it last leaves one and from half way between, out in eight directions until a point is seen from both ends, then back
+// to the nearest such point. Where that finds none (a wall as thick as a room, a corridor's corner, a sound behind a
+// machine) the points along rays sent all round from both ends are tried, one bend and then two, the shortest way first,
+// and the way found is pulled tight round its corners. What the edges take is Maekawa's: 10 log(3 + 20 N) dB, N the detour
+// in half waves, and kSoft of that is taken, as with Steam Audio's ways (its own loss at a bend was more than a doorway
+// sounds like)
 constexpr float kSoft = 0.6f;
 constexpr float kBand[3] = {400, 2500, 10000};  // Hz
 constexpr float kOut[] = {0.25f, 0.6f, 1.2f, 2.4f, 4.8f, 8.0f};
+constexpr int kRays = 96;        // all round, from the listener and from the sound
+constexpr float kReach = 40;     // metres, of those rays
+constexpr float kAlong[] = {0.25f, 0.55f, 0.9f};  // where along each a bend is tried
+constexpr int kTries = 160;      // pairs of points looked between, the shortest first
+constexpr float kMost = 0.6f;    // of the bounces: a hidden sound stays quieter than one in sight in the hardest room
 
-Bend Round(const Level& level, const Vec& ear, const Vec& sound) {
-    Bend best;
-    Vec d = Sub(sound, ear);
-    float straight = Length(d), near_end, far_end;
-    if (straight < 0.1f) return best;
-    Vec along = Unit(d);
-    if (!level.Hit(ear, along, straight, near_end)) return best;
-    if (!level.Hit(sound, {-along[0], -along[1], -along[2]}, straight, far_end)) return best;
+struct Fan {
+    struct Ray {
+        Vec along;
+        float reach;
+        const Level::Triangle* met;
+    } rays[kRays];
+};
+
+void Send(const Level& level, const Vec& from, Fan& fan) {
+    for (int i = 0; i < kRays; i++) {
+        float y = 1 - 2 * (float(i) + 0.5f) / kRays, flat = std::sqrt(1 - y * y), turn = float(i) * 2.39996323f;
+        Fan::Ray& ray = fan.rays[i];
+        ray.along = {flat * std::cos(turn), y, flat * std::sin(turn)};
+        ray.met = level.Hit(from, ray.along, kReach, ray.reach);
+    }
+}
+
+// the point drawn in towards the straight line between its neighbours, as far as both still see it
+Vec Pull(const Level& level, const Vec& before, const Vec& at, const Vec& after) {
+    Vec line = Sub(after, before);
+    float whole = Dot(line, line);
+    Vec foot = Add(before, line, whole > 1e-6f ? std::clamp(Dot(Sub(at, before), line) / whole, 0.0f, 1.0f) : 0.0f);
+    float seen = 0, hidden = 1;
+    for (int halve = 0; halve < 6; halve++) {
+        float half = 0.5f * (seen + hidden);
+        Vec p = Add(at, Sub(foot, at), half);
+        (level.Clear(before, p) && level.Clear(p, after) ? seen : hidden) = half;
+    }
+    return Add(at, Sub(foot, at), seen);
+}
+
+bool Beside(const Level& level, const Vec& ear, const Vec& sound, float straight, Bend& best) {
+    float near_end, far_end;
+    Vec along = Unit(Sub(sound, ear));
+    if (!level.Hit(ear, along, straight, near_end)) return false;
+    if (!level.Hit(sound, {-along[0], -along[1], -along[2]}, straight, far_end)) return false;
     far_end = std::max(straight - far_end, near_end);
     Vec side = Unit(std::fabs(along[1]) > 0.95f ? Cross(along, {1, 0, 0}) : Cross(along, {0, 1, 0})), up = Cross(side, along);
     float planes[3] = {near_end, far_end, 0.5f * (near_end + far_end)};
@@ -168,34 +205,114 @@ Bend Round(const Level& level, const Vec& ear, const Vec& sound) {
             }
         }
     }
-    for (int b = 0; best.found && b < 3; b++) {
-        float half_waves = 2 * (best.length - straight) * kBand[b] / 343;
-        best.keeps[b] = std::pow(10.0f, -kSoft * 10 * std::log10(3 + 20 * half_waves) / 20);
-    }
-    return best;
+    return best.found;
 }
 
-// Rays from the listener all round, and from what each meets one to the sound: a surface both see gives back what it
-// does not absorb, evenly over its half sphere. The sum of 4/n (1 - absorbed) cos / r^2 of them, next to the straight
-// sound's 1 / d^2
-float Bounced(const Level& level, const Vec& ear, const Vec& sound) {
-    constexpr int kRays = 64;
-    float straight = Length(Sub(sound, ear)), sum = 0;
-    for (int i = 0; i < kRays; i++) {
-        float y = 1 - 2 * (float(i) + 0.5f) / kRays, flat = std::sqrt(1 - y * y), turn = float(i) * 2.39996323f;
-        Vec along{flat * std::cos(turn), y, flat * std::sin(turn)};
-        float far_off;
-        const Level::Triangle* t = level.Hit(ear, along, 60, far_off);
-        if (!t) continue;
-        Vec at = Add(ear, along, far_off - 2 * kSkin), to = Sub(sound, at);
-        float r = std::max(Length(to), 0.5f);
-        Vec face = Unit(Cross(t->ab, t->ac)), toward = Unit(to);
-        // the side of it the listener sees is the side that has to face the sound
-        float facing = Dot(face, toward) * (Dot(face, along) > 0 ? -1.0f : 1.0f);
-        if (facing <= 0 || !level.Clear(at, sound)) continue;
-        sum += 4.0f / kRays * (1 - t->absorbs) * facing / (r * r);
+bool Through(const Level& level, const Vec& ear, const Vec& sound, const Fan& from_ear, const Fan& from_sound, Bend& best) {
+    constexpr int kPoints = kRays * int(std::size(kAlong));
+    struct Try {
+        float length;
+        int a, b;  // points of the listener's and the sound's; -1 for none
+    };
+    static thread_local std::vector<Try> tries;
+    static thread_local std::vector<Vec> ears, sounds;
+    static thread_local std::vector<float> to_ear, to_sound;
+    ears.resize(kPoints), sounds.resize(kPoints), to_ear.resize(kPoints), to_sound.resize(kPoints);
+    tries.clear();
+    for (int i = 0, n = 0; i < kRays; i++)
+        for (float part : kAlong) {
+            const Fan::Ray &a = from_ear.rays[i], &b = from_sound.rays[i];
+            to_ear[size_t(n)] = a.reach * part, to_sound[size_t(n)] = b.reach * part;
+            ears[size_t(n)] = Add(ear, a.along, a.reach * part), sounds[size_t(n)] = Add(sound, b.along, b.reach * part);
+            tries.push_back({to_ear[size_t(n)] + Length(Sub(sound, ears[size_t(n)])), n, -1});
+            tries.push_back({to_sound[size_t(n)] + Length(Sub(ear, sounds[size_t(n)])), -1, n});
+            n++;
+        }
+    auto shorter = [](const Try& x, const Try& y) { return x.length < y.length; };
+    // the ends of a try, seen from one another
+    auto clear = [&](const Try& t) {
+        return level.Clear(t.a < 0 ? ear : ears[size_t(t.a)], t.b < 0 ? sound : sounds[size_t(t.b)]);
+    };
+    std::sort(tries.begin(), tries.end(), shorter);
+    Try one{1e30f, -1, -1}, two{1e30f, -1, -1};
+    for (const Try& t : tries)
+        if (clear(t)) {
+            one = t;
+            break;
+        }
+    // two bends only where they would be clearly shorter than the one
+    tries.clear();
+    float under = std::min(one.length * 0.8f, 4 * kReach);
+    for (int a = 0; a < kPoints; a++)
+        for (int b = 0; b < kPoints; b++) {
+            Vec d = Sub(ears[size_t(a)], sounds[size_t(b)]);
+            float ends = to_ear[size_t(a)] + to_sound[size_t(b)];
+            if (ends < under && Dot(d, d) < (under - ends) * (under - ends)) tries.push_back({ends + Length(d), a, b});
+        }
+    // a spread of them, not the shortest kTries: those lie side by side and all meet the same wall
+    size_t keep = std::min<size_t>(tries.size(), kTries * 24);
+    if (keep) {
+        std::partial_sort(tries.begin(), tries.begin() + ptrdiff_t(keep), tries.end(), shorter);
+        size_t every = std::max<size_t>(1, keep / kTries);
+        for (size_t i = 0; i < keep; i += every)
+            if (clear(tries[i])) {
+                two = tries[i];
+                break;
+            }
     }
-    return std::sqrt(std::min(sum * straight * straight, 1.0f));
+    if (one.length > 1e29f && two.length > 1e29f) return false;
+    if (two.length < one.length) {
+        Vec p = ears[size_t(two.a)], q = sounds[size_t(two.b)];
+        for (int pass = 0; pass < 3; pass++) {
+            p = Pull(level, ear, p, q);
+            q = Pull(level, p, q, sound);
+        }
+        best.at = p;
+        best.length = Length(Sub(p, ear)) + Length(Sub(q, p)) + Length(Sub(sound, q));
+    } else {
+        Vec p = Pull(level, ear, one.a < 0 ? sounds[size_t(one.b)] : ears[size_t(one.a)], sound);
+        best.at = p;
+        best.length = Length(Sub(p, ear)) + Length(Sub(sound, p));
+    }
+    return best.found = true;
+}
+
+// What the listener's rays meet and the sound sees gives back what it does not absorb, evenly over its half sphere: the
+// sum of 4/n (1 - absorbed) cos / r^2 of them, next to the straight sound's 1 / d^2
+void Bounced(const Level& level, const Vec& ear, const Vec& sound, float straight, const Fan& fan, Bounce& out) {
+    float sum[3] = {};
+    for (const Fan::Ray& ray : fan.rays) {
+        if (!ray.met) continue;
+        Vec at = Add(ear, ray.along, ray.reach - 2 * kSkin), to = Sub(sound, at);
+        float r = std::max(Length(to), 0.5f);
+        Vec face = Unit(Cross(ray.met->ab, ray.met->ac));
+        // the side of it the listener sees is the side that has to face the sound
+        float facing = Dot(face, Unit(to)) * (Dot(face, ray.along) > 0 ? -1.0f : 1.0f);
+        if (facing <= 0 || !level.Clear(at, sound)) continue;
+        float part = 4.0f / kRays * facing / (r * r);
+        for (int b = 0; b < 3; b++) sum[b] += part * (1 - ray.met->absorbs[b]);
+        out.from = Add(out.from, ray.along, part);
+    }
+    out.from = Unit(out.from);
+    for (int b = 0; b < 3; b++) out.keeps[b] = std::min(std::sqrt(sum[b]) * straight, kMost);
+}
+
+Heard Look(const Level& level, const Vec& ear, const Vec& sound) {
+    Heard out;
+    float straight = Length(Sub(sound, ear));
+    if (straight < 0.1f || level.Empty()) return out;
+    static thread_local Fan from_ear, from_sound;
+    Send(level, ear, from_ear);
+    Bounced(level, ear, sound, straight, from_ear, out.bounce);
+    if (!Beside(level, ear, sound, straight, out.bend)) {
+        Send(level, sound, from_sound);
+        Through(level, ear, sound, from_ear, from_sound, out.bend);
+    }
+    for (int b = 0; out.bend.found && b < 3; b++) {
+        float half_waves = 2 * std::max(out.bend.length - straight, 0.0f) * kBand[b] / 343;
+        out.bend.keeps[b] = std::pow(10.0f, -kSoft * 10 * std::log10(3 + 20 * half_waves) / 20);
+    }
+    return out;
 }
 
 }  // namespace audio::bends

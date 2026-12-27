@@ -1,12 +1,11 @@
 #pragma once
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 // What a wall's edge and the walls round about leave of a sound that has a wall before it, found with rays of our own
-// through the level's triangles: how it bends round the nearest edge, and how much of it reaches the listener off one
-// surface both can see. Metres throughout. One thread at a time but for Clear and Hit
+// through the level's triangles: how it bends round the nearest edges, and how much of it reaches the listener off the
+// surfaces both can see. Metres throughout, and one thread
 namespace audio::bends {
 
 using Vec = std::array<float, 3>;
@@ -15,7 +14,7 @@ class Level {
 public:
     struct Triangle {
         Vec a, ab, ac;
-        float absorbs;  // of the middle band
+        float absorbs[3];  // of the low, middle and high band
     };
     void Build(std::vector<Triangle> triangles);
     void SetDoors(std::vector<Triangle> doors) { doors_ = std::move(doors); }
@@ -37,13 +36,18 @@ private:
 
 struct Bend {
     bool found = false;
-    Vec at{};          // the edge it bends round
+    Vec at{};          // the edge it reaches the listener from
     float length = 0;  // from the sound to the listener by it
     float keeps[3]{};  // of the low, middle and high band, next to the same way with no wall
 };
-Bend Round(const Level& level, const Vec& ear, const Vec& sound);
-
-// the amplitude of the sound's first bounces at the listener, next to the sound with nothing between
-float Bounced(const Level& level, const Vec& ear, const Vec& sound);
+struct Bounce {
+    Vec from{};        // the unit direction most of it comes from
+    float keeps[3]{};  // the first bounces' amplitude, next to the sound with nothing between
+};
+struct Heard {
+    Bend bend;
+    Bounce bounce;
+};
+Heard Look(const Level& level, const Vec& ear, const Vec& sound);
 
 }  // namespace audio::bends

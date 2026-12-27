@@ -121,8 +121,6 @@ struct Sound {
     // the pathing's last answer and where the listener and the sound were when it last changed (a stale answer)
     float way_sh[4] = {};
     float way_ear[3] = {}, way_src[3] = {};
-    // how loud its first bounces off the walls round about are, next to it unblocked (bends.h), and as heard
-    float bounce = 0, bounce_heard = 0;
 };
 
 std::mutex g_mutex;  // the members below
@@ -737,12 +735,13 @@ IPLCoordinateSpace3 At(const float p[3], float meters) {
 // A sound behind a wall is bent round its edges and bounced off what both it and the listener see by our own rays
 // (bends.h), beside Steam Audio's ways: those run between points metres apart, and a sound a step behind a corner that no
 // two of them joined had only what came through the wall, 21 to 32 dB down (a player's report, 27 Dec 2026). Worked out
-// again when either end has moved kBendMoved or the doors change, for kBendsARun sounds at most each run of the rays
-constexpr float kBendMoved = 0.1f;  // metres
-constexpr int kBendsARun = 6;
+// again when either end has moved kBendMoved, or that share of the way between them, or the doors change; sounds never
+// looked at come first, and past kBendTime the rest wait for the next run of the rays
+constexpr float kBendMoved = 0.1f;       // metres
+constexpr float kBendMovedShare = 0.02f;
+constexpr int64_t kBendTime = 6;         // milliseconds
 struct Beyond {
-    bends::Bend bend;
-    float bounce = 0;
+    bends::Heard heard;
     bends::Vec ear{}, sound{};
     uint64_t doors = 0;
 };
@@ -754,7 +753,8 @@ void HandBends(bends::Level& rays, const std::vector<IPLVector3>& vertices, cons
         const IPLVector3 &a = vertices[size_t(triangles[t].indices[0])], &b = vertices[size_t(triangles[t].indices[1])],
                          &c = vertices[size_t(triangles[t].indices[2])];
         out.push_back({{a.x, a.y, a.z}, {b.x - a.x, b.y - a.y, b.z - a.z}, {c.x - a.x, c.y - a.y, c.z - a.z},
-                       materials[size_t(material[t])].absorption[1]});
+                       {}});
+        std::copy_n(materials[size_t(material[t])].absorption, 3, out.back().absorbs);
     }
     rays.Build(std::move(out));
 }
@@ -770,7 +770,7 @@ void HandDoors(bends::Level& rays, const std::vector<Door>& doors, float meters)
                 tri.ab[k] = d.corner[t][k] * meters - tri.a[k];
                 tri.ac[k] = d.corner[t + 1][k] * meters - tri.a[k];
             }
-            tri.absorbs = d.made.absorption[1];
+            std::copy_n(d.made.absorption, 3, tri.absorbs);
             out.push_back(tri);
         }
     }
@@ -1318,6 +1318,8 @@ void Run() {
     int64_t said = NowMs();
     bool room_started = false;
     bends::Level rays;
+    size_t looks = 0;
+    int64_t took_most = 0, bends_most = 0;  // milliseconds, for the log
     uint32_t heard_by[3] = {};  // for the log: looks at sounds behind walls, heard by a way, by an edge, by neither
     std::unordered_map<uint32_t, Beyond> beyond;
     for (;;) {
@@ -1463,43 +1465,46 @@ void Run() {
             }
             g_ipl.iplSourceSetInputs(it->second, flags, &in);
         }
+        int64_t look_began = NowMs();
         g_ipl.iplSimulatorRunDirect(s.simulator);
         if (ways) g_ipl.iplSimulatorRunPathing(s.simulator);
         for (auto it = beyond.begin(); it != beyond.end();)
             it = std::any_of(jobs.begin(), jobs.end(), [&](const Job& j) { return j.id == it->first; }) ? std::next(it)
                                                                                                          : beyond.erase(it);
-        int bent = 0;
-        for (size_t k = 0; k < jobs.size() && bent < kBendsARun; k++) {
-            const Job& j = jobs[k];
-            auto it = s.sources.find(j.id);
-            if (j.beside || it == s.sources.end()) continue;
-            IPLSimulationOutputs out{};
-            g_ipl.iplSourceGetOutputs(it->second, IPL_SIMULATIONFLAGS_DIRECT, &out);
-            if (out.direct.occlusion > 0.98f) continue;
-            bends::Vec ear{listener[0] * meters, listener[1] * meters, listener[2] * meters};
-            bends::Vec sound{j.pos[0] * meters, j.pos[1] * meters, j.pos[2] * meters};
-            auto known = beyond.find(j.id);
-            if (known != beyond.end() && known->second.doors == s.doors_built) {
-                float moved = 0;
-                for (int i = 0; i < 3; i++)
-                    moved = std::max({moved, std::fabs(ear[i] - known->second.ear[i]), std::fabs(sound[i] - known->second.sound[i])});
-                if (moved < kBendMoved) continue;
+        int64_t bends_began = NowMs();
+        for (int known_too = 0; known_too < 2; known_too++) {
+            for (size_t k = 0; k < jobs.size() && NowMs() - bends_began < kBendTime; k++) {
+                const Job& j = jobs[(k + looks) % jobs.size()];
+                auto it = s.sources.find(j.id);
+                if (j.beside || it == s.sources.end()) continue;
+                IPLSimulationOutputs out{};
+                g_ipl.iplSourceGetOutputs(it->second, IPL_SIMULATIONFLAGS_DIRECT, &out);
+                if (out.direct.occlusion > 0.98f) continue;
+                bends::Vec ear{listener[0] * meters, listener[1] * meters, listener[2] * meters};
+                bends::Vec sound{j.pos[0] * meters, j.pos[1] * meters, j.pos[2] * meters};
+                auto known = beyond.find(j.id);
+                if ((known != beyond.end()) != (known_too != 0)) continue;
+                if (known_too && known->second.doors == s.doors_built) {
+                    float moved = 0, apart = 0;
+                    for (size_t i = 0; i < 3; i++) {
+                        moved = std::max({moved, std::fabs(ear[i] - known->second.ear[i]),
+                                          std::fabs(sound[i] - known->second.sound[i])});
+                        apart = std::max(apart, std::fabs(ear[i] - sound[i]));
+                    }
+                    if (moved < std::max(kBendMoved, kBendMovedShare * apart)) continue;
+                }
+                beyond[j.id] = {bends::Look(rays, ear, sound), ear, sound, s.doors_built};
             }
-            Beyond& b = beyond[j.id];
-            b.bend = bends::Round(rays, ear, sound);
-            b.bounce = bends::Bounced(rays, ear, sound);
-            b.ear = ear;
-            b.sound = sound;
-            b.doors = s.doors_built;
-            bent++;
         }
+        looks++;
+        took_most = std::max(took_most, NowMs() - look_began);
+        bends_most = std::max(bends_most, NowMs() - bends_began);
         std::lock_guard<std::mutex> lock(g_mutex);
         for (const Job& j : jobs) {
             auto sound = g_sounds.find(j.id);
             if (sound == g_sounds.end()) continue;
             float* target = sound->second.target;
             sound->second.way = false;
-            sound->second.bounce = 0;
             auto it = s.sources.find(j.id);
             if (j.beside || it == s.sources.end()) {
                 std::fill(target, target + 3, 1.0f);
@@ -1514,25 +1519,37 @@ void Run() {
             // fallen off as 1 / metres along it: its length is in W, where it comes from in the other three. It
             // brings what the walls took from the sound, less what its bends take
             if (target[1] > 0.98f) continue;
-            // first round the wall's own edge, where there is one; a way of Steam Audio's that brings more takes its place
+            // First round the wall's own edges, where there is a way; one of Steam Audio's that brings more takes its place.
+            // What bounces off the walls both can see comes with either, or alone from where most of it comes from
             float edge = 0;  // the middle band it brings, at its length
             uint32_t* tally = target[1] < 0.5f ? heard_by : nullptr;
             if (tally) tally[2]++;
+            float straight = 0;
+            for (int k = 0; k < 3; k++) straight += (j.pos[k] - listener[k]) * (j.pos[k] - listener[k]);
+            straight = std::max(std::sqrt(straight), 1e-3f);
+            const Beyond* past = nullptr;
+            // what a way of this length (the level's units) brings of a band, and the bounces with it
+            auto with_bounce = [&](float keeps, float length, int b) {
+                float bounce = past ? past->heard.bounce.keeps[b] * length / straight : 0.0f;
+                return (1 - target[b]) * std::min(std::hypot(keeps, bounce), 1.0f);
+            };
             if (auto b = beyond.find(j.id); b != beyond.end()) {
                 Sound& so = sound->second;
-                so.bounce = b->second.bounce;
-                if (const bends::Bend& bend = b->second.bend; bend.found) {
-                    float d[3], span = 0;
-                    for (int k = 0; k < 3; k++) d[k] = bend.at[size_t(k)] / meters - listener[k], span += d[k] * d[k];
-                    span = std::max(std::sqrt(span), 1e-3f);
-                    for (int k = 0; k < 3; k++) {
-                        so.way_from[k] = listener[k] + d[k] / span * bend.length / meters;
-                        so.way_gain[k] = (1 - target[k]) * bend.keeps[k];
-                    }
-                    edge = bend.keeps[1] / bend.length;
-                    so.way = true;
-                    if (tally) tally[2]--, tally[1]++;
+                past = &b->second;
+                const bends::Bend& bend = past->heard.bend;
+                float d[3], span = 0, length = bend.found ? bend.length / meters : straight;
+                for (int k = 0; k < 3; k++) {
+                    d[k] = bend.found ? bend.at[size_t(k)] / meters - listener[k] : past->heard.bounce.from[size_t(k)];
+                    span += d[k] * d[k];
                 }
+                span = std::max(std::sqrt(span), 1e-3f);
+                for (int k = 0; k < 3; k++) {
+                    so.way_from[k] = listener[k] + d[k] / span * length;
+                    so.way_gain[k] = with_bounce(bend.found ? bend.keeps[k] : 0.0f, length, k);
+                }
+                so.way = bend.found || past->heard.bounce.keeps[1] > 0.01f;
+                if (bend.found) edge = bend.keeps[1] / bend.length;
+                if (tally && so.way) tally[2]--, tally[1]++;
             }
             const float* sh = ways ? out.pathing.shCoeffs : nullptr;
             constexpr float kW = 0.2820948f;
@@ -1571,7 +1588,7 @@ void Run() {
             Sound& so = sound->second;
             for (int k = 0; k < 3; k++) {
                 so.way_from[k] = listener[k] + from[k] / length * along;
-                so.way_gain[k] = (1 - target[k]) * std::clamp(eq[k] / most, 0.0f, 1.0f);  // what the walls took
+                so.way_gain[k] = with_bounce(std::clamp(eq[k] / most, 0.0f, 1.0f), along, k);  // what the walls took
             }
             if (tally) tally[so.way ? 1 : 2]--, tally[0]++;
             so.way = true;
@@ -1584,8 +1601,10 @@ void Run() {
                  "%.3f  %.3f %.3f %.3f  %.3f %.3f %.3f",
                  listener[0], listener[1], listener[2], g_sounds.size(), blocked, g_origin[0], g_origin[1], g_origin[2],
                  g_axes[0], g_axes[1], g_axes[2], g_axes[3], g_axes[4], g_axes[5], g_axes[6], g_axes[7], g_axes[8]);
-            LOGR("acoustics: sounds behind walls heard by a way %u times, round an edge %u, by neither %u", heard_by[0],
-                 heard_by[1], heard_by[2]);
+            LOGR("acoustics: sounds behind walls heard by a way %u times, round an edge or off a wall %u, by neither %u; a "
+                 "look took %lld ms at most, %lld of it the edges", heard_by[0], heard_by[1], heard_by[2],
+                 static_cast<long long>(took_most), static_cast<long long>(bends_most));
+            took_most = bends_most = 0;
             std::fill(heard_by, heard_by + 3, 0u);
             for (const auto& [id, sound] : g_sounds) {
                 if (n++ >= 8) break;
@@ -1802,17 +1821,6 @@ bool Way(uint32_t id, float pos[3], float gain[3]) {
     float d[3] = {sound.way_at[0] - g_origin[0], sound.way_at[1] - g_origin[1], sound.way_at[2] - g_origin[2]};
     for (int i = 0; i < 3; i++) pos[i] = d[0] * g_axes[i * 3] + d[1] * g_axes[i * 3 + 1] + d[2] * g_axes[i * 3 + 2];
     return true;
-}
-
-float Bounce(uint32_t id) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_sounds.find(id);
-    if (it == g_sounds.end()) return 0;
-    Sound& sound = it->second;
-    float want = g_on && g_scene && Heard(NowMs()) ? sound.bounce * g_strength : 0.0f;
-    sound.bounce_heard += (want - sound.bounce_heard) * kWayFollow;
-    if (sound.bounce_heard < 1e-4f) sound.bounce_heard = 0;
-    return sound.bounce_heard;
 }
 
 void SetRoom(bool on, float level) {
