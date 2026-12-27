@@ -115,6 +115,9 @@ bool Way(uint32_t sound, float pos[3], float gain[3]);
 // acoustics_reverb and acoustics_reverb_level; XBE_ACOUSTICS_REVERB 0 or 1 overrides). Needs the acoustics on and a
 // level
 void SetRoom(bool on, float level);
+// the mixer, once a block: how loud a sound behind a wall is by its first bounces off the walls it shares with the
+// listener, next to the same sound unblocked; 0 for one in sight. The room is sent that much of it
+float Bounce(uint32_t sound);
 bool Room();  // wanted and able: the mixer sends to it, and a title's own reverb stands down
 // A recording's own echo. Some of a title's sounds were recorded or mastered with a room's ring on them (a shot's
 // second of hall), which with the room above is two rooms at once. An echo pressed as flat as these are cannot be told

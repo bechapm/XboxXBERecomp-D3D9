@@ -864,7 +864,9 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
     bool way = ears && through && audio::acoustics::Way(v.obj, way_from, way_gain);
     bool detour = way || v.way.band[0] != 0 || v.way.band[1] != 0 || v.way.band[2] != 0;
     static std::vector<float> dry;
-    if (detour) dry.assign(frames, 0.0f);
+    // and off the walls it shares with the listener: the room hears that much of it, whatever the walls between take
+    float bounce = ears && audio::acoustics::Room() ? audio::acoustics::Bounce(v.obj) : 0.0f;
+    if (detour || bounce > 0) dry.assign(frames, 0.0f);
     // a placed sound known to end in a recorded echo loses some of it while the room answers it (TailGain)
     float kept = at.on && !v.stream && !v.looping && v.body >= 0 ? audio::acoustics::Tails() : 1.0f;
     uint32_t got = 0;
@@ -886,7 +888,7 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
             float gain = Envelope(v.eg.mode, v.eg.delay, v.eg.attack, v.eg.hold, v.eg.decay, v.eg.sustain, v.eg.at++);
             for (uint32_t c = 0; c < channels; c++) row[c] *= gain;
         }
-        if (detour) dry[i] = row[0];
+        if (detour || bounce > 0) dry[i] = row[0];
         if (filter) {
             for (int b = 0; b < 3; b++) band[b] += band_step[b];
             for (uint32_t c = 0; c < channels; c++)
@@ -940,9 +942,12 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
     if (got && (send != 0 || v.send != 0) && g_room_send.size() >= frames) {
         float direct = std::max(at.att, 0.0f), round = got == frames && detour && way ? at.att * at.front : 0.0f;
         float level = v.send, step = (send - v.send) / float(frames);
+        // only what the bounces bring over what is heard of it anyway
+        float more = bounce > 0 ? direct * std::max(bounce - walls[1] - v.way.band[1], 0.0f) : 0.0f;
         for (uint32_t i = 0; i < got; i++) {
             level += step;
-            g_room_send[i] += (rows[size_t(i) * kRows] * direct + (round != 0 ? g_way_mono[i] * round : 0.0f)) * level;
+            g_room_send[i] += (rows[size_t(i) * kRows] * direct + (round != 0 ? g_way_mono[i] * round : 0.0f) +
+                               (more > 0 ? dry[i] * more : 0.0f)) * level;
         }
     }
     v.send = got ? send : 0.0f;
@@ -1046,6 +1051,7 @@ void MixPlaced(Placed& st, uint32_t id, const float pos[3], float within, float 
         float local[3] = {Dot(d, right), Dot(d, g_top), Dot(d, g_front)};
         head = audio::acoustics::Ears(id, 0, local, mono.data(), ear[0].data(), ear[1].data(), frames);
     }
+    float bounce = room ? std::max(audio::acoustics::Bounce(id) - walls[1] - st.way.band[1], 0.0f) : 0.0f;
     float head_step = ((head && audio::acoustics::Headphones() ? 1.0f : 0.0f) - st.head) / float(frames);
     float level = att * 0.70710678f;
     for (uint32_t i = 0; i < frames; i++) {
@@ -1061,7 +1067,7 @@ void MixPlaced(Placed& st, uint32_t id, const float pos[3], float within, float 
             l += both[size_t(i) * kRows + kLeftEar];
             r += both[size_t(i) * kRows + kRightEar];
         }
-        if (room) g_room_send[i] += mono[i] * level + (detour ? g_way_mono[i] : 0.0f);
+        if (room) g_room_send[i] += (mono[i] + dry[i] * bounce) * level + (detour ? g_way_mono[i] : 0.0f);
         float* frame = bins + size_t(i) * kBins;
         frame[kFrontLeft] += l;
         frame[kFrontRight] += r;
