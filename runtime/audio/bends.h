@@ -10,6 +10,9 @@ namespace audio::bends {
 
 using Vec = std::array<float, 3>;
 
+// what a ray's end is: what may stand on a surface, a bend in the air, or exactly that point
+enum End { kOnWall, kInAir, kAtPoint };
+
 class Level {
 public:
     struct Triangle {
@@ -20,9 +23,9 @@ public:
     void SetDoors(std::vector<Triangle> doors) { doors_ = std::move(doors); }
     bool Empty() const { return triangles_.empty(); }
 
-    bool Clear(const Vec& from, const Vec& to) const;
+    bool Clear(const Vec& from, const Vec& to, End start = kOnWall, End end = kOnWall) const;
     // the first surface within reach along a unit direction: how far, and which triangle; null for none
-    const Triangle* Hit(const Vec& from, const Vec& along, float reach, float& distance) const;
+    const Triangle* Hit(const Vec& from, const Vec& along, float reach, float& distance, float least = 0.01f) const;
 
 private:
     struct Node {

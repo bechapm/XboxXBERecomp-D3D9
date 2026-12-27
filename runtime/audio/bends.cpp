@@ -20,10 +20,13 @@ Vec Unit(const Vec& a) {
     return l > 1e-6f ? Vec{a[0] / l, a[1] / l, a[2] / l} : Vec{0, 1, 0};
 }
 
-constexpr float kSkin = 0.01f;  // a ray starts and ends this far off what it runs between
+// The listener and a sound may stand on a surface, so a ray starts and ends this far off them. A bend stands in the air:
+// a ray runs this far past it, or a point on a wall as thin as a sheet would be seen from both its sides (a level's
+// walls are such sheets, and the test sound came through them nearly whole, 27 Dec 2026)
+constexpr float kSkin = 0.02f;
 
-// how far along the ray the triangle is, under `most`; negative: missed
-float Meet(const Level::Triangle& t, const Vec& from, const Vec& along, float most) {
+// how far along the ray the triangle is, past `least` and under `most`; negative: missed
+float Meet(const Level::Triangle& t, const Vec& from, const Vec& along, float least, float most) {
     Vec p = Cross(along, t.ac);
     float det = Dot(t.ab, p);
     if (std::fabs(det) < 1e-9f) return -1;
@@ -34,7 +37,7 @@ float Meet(const Level::Triangle& t, const Vec& from, const Vec& along, float mo
     float v = Dot(along, q) / det;
     if (v < 0 || u + v > 1) return -1;
     float d = Dot(t.ac, q) / det;
-    return d > kSkin && d < most ? d : -1;
+    return d > least && d < most ? d : -1;
 }
 
 }  // namespace
@@ -77,11 +80,11 @@ void Level::Split(uint32_t node, uint32_t depth) {
     Split(left + 1, depth + 1);
 }
 
-const Level::Triangle* Level::Hit(const Vec& from, const Vec& along, float reach, float& distance) const {
+const Level::Triangle* Level::Hit(const Vec& from, const Vec& along, float reach, float& distance, float least) const {
     const Triangle* met = nullptr;
     float most = reach;
     for (const Triangle& t : doors_)
-        if (float d = Meet(t, from, along, most); d > 0) most = d, met = &t;
+        if (float d = Meet(t, from, along, least, most); d > 0) most = d, met = &t;
     if (!nodes_.empty()) {
         Vec over;
         for (int k = 0; k < 3; k++) over[k] = 1 / (std::fabs(along[k]) > 1e-12f ? along[k] : 1e-12f);
@@ -103,17 +106,18 @@ const Level::Triangle* Level::Hit(const Vec& from, const Vec& along, float reach
                 continue;
             }
             for (uint32_t i = node.first; i < node.first + node.count; i++)
-                if (float d = Meet(triangles_[i], from, along, most); d > 0) most = d, met = &triangles_[i];
+                if (float d = Meet(triangles_[i], from, along, least, most); d > 0) most = d, met = &triangles_[i];
         }
     }
     distance = most;
     return met;
 }
 
-bool Level::Clear(const Vec& from, const Vec& to) const {
+bool Level::Clear(const Vec& from, const Vec& to, End start, End end) const {
     Vec d = Sub(to, from);
     float length = Length(d), at;
-    return length <= 2 * kSkin || !Hit(from, Unit(d), length - kSkin, at);
+    float least = start == kOnWall ? kSkin : start == kInAir ? -kSkin : 0, most = length + (end == kOnWall ? -kSkin : end == kInAir ? kSkin : 0);
+    return most <= least || length < 1e-4f || !Hit(from, Unit(d), most, at, least);
 }
 
 // The way round one edge is looked for beside the straight line first: from where the line first meets a wall, from where
@@ -150,7 +154,7 @@ void Send(const Level& level, const Vec& from, Fan& fan) {
 }
 
 // the point drawn in towards the straight line between its neighbours, as far as both still see it
-Vec Pull(const Level& level, const Vec& before, const Vec& at, const Vec& after) {
+Vec Pull(const Level& level, const Vec& before, const Vec& at, const Vec& after, End first, End last) {
     Vec line = Sub(after, before);
     float whole = Dot(line, line);
     Vec foot = Add(before, line, whole > 1e-6f ? std::clamp(Dot(Sub(at, before), line) / whole, 0.0f, 1.0f) : 0.0f);
@@ -158,7 +162,7 @@ Vec Pull(const Level& level, const Vec& before, const Vec& at, const Vec& after)
     for (int halve = 0; halve < 6; halve++) {
         float half = 0.5f * (seen + hidden);
         Vec p = Add(at, Sub(foot, at), half);
-        (level.Clear(before, p) && level.Clear(p, after) ? seen : hidden) = half;
+        (level.Clear(before, p, first, kInAir) && level.Clear(p, after, kInAir, last) ? seen : hidden) = half;
     }
     return Add(at, Sub(foot, at), seen);
 }
@@ -182,7 +186,7 @@ bool Beside(const Level& level, const Vec& ear, const Vec& sound, float straight
             };
             auto seen = [&](float out) {
                 Vec at = Add(foot, way, out);
-                return level.Clear(ear, at) && level.Clear(sound, at);
+                return level.Clear(ear, at, kOnWall, kInAir) && level.Clear(at, sound, kInAir, kOnWall);
             };
             float blocked = 0;
             for (float out : kOut) {
@@ -231,7 +235,8 @@ bool Through(const Level& level, const Vec& ear, const Vec& sound, const Fan& fr
     auto shorter = [](const Try& x, const Try& y) { return x.length < y.length; };
     // the ends of a try, seen from one another
     auto clear = [&](const Try& t) {
-        return level.Clear(t.a < 0 ? ear : ears[size_t(t.a)], t.b < 0 ? sound : sounds[size_t(t.b)]);
+        return level.Clear(t.a < 0 ? ear : ears[size_t(t.a)], t.b < 0 ? sound : sounds[size_t(t.b)], t.a < 0 ? kOnWall : kInAir,
+                           t.b < 0 ? kOnWall : kInAir);
     };
     std::sort(tries.begin(), tries.end(), shorter);
     Try one{1e30f, -1, -1}, two{1e30f, -1, -1};
@@ -264,13 +269,13 @@ bool Through(const Level& level, const Vec& ear, const Vec& sound, const Fan& fr
     if (two.length < one.length) {
         Vec p = ears[size_t(two.a)], q = sounds[size_t(two.b)];
         for (int pass = 0; pass < 3; pass++) {
-            p = Pull(level, ear, p, q);
-            q = Pull(level, p, q, sound);
+            p = Pull(level, ear, p, q, kOnWall, kInAir);
+            q = Pull(level, p, q, sound, kInAir, kOnWall);
         }
         best.at = p;
         best.length = Length(Sub(p, ear)) + Length(Sub(q, p)) + Length(Sub(sound, q));
     } else {
-        Vec p = Pull(level, ear, one.a < 0 ? sounds[size_t(one.b)] : ears[size_t(one.a)], sound);
+        Vec p = Pull(level, ear, one.a < 0 ? sounds[size_t(one.b)] : ears[size_t(one.a)], sound, kOnWall, kOnWall);
         best.at = p;
         best.length = Length(Sub(p, ear)) + Length(Sub(sound, p));
     }
@@ -283,12 +288,12 @@ void Bounced(const Level& level, const Vec& ear, const Vec& sound, float straigh
     float sum[3] = {};
     for (const Fan::Ray& ray : fan.rays) {
         if (!ray.met) continue;
-        Vec at = Add(ear, ray.along, ray.reach - 2 * kSkin), to = Sub(sound, at);
+        Vec at = Add(ear, ray.along, ray.reach - kSkin), to = Sub(sound, at);
         float r = std::max(Length(to), 0.5f);
         Vec face = Unit(Cross(ray.met->ab, ray.met->ac));
         // the side of it the listener sees is the side that has to face the sound
         float facing = Dot(face, Unit(to)) * (Dot(face, ray.along) > 0 ? -1.0f : 1.0f);
-        if (facing <= 0 || !level.Clear(at, sound)) continue;
+        if (facing <= 0 || !level.Clear(at, sound, kAtPoint, kOnWall)) continue;
         float part = 4.0f / kRays * facing / (r * r);
         for (int b = 0; b < 3; b++) sum[b] += part * (1 - ray.met->absorbs[b]);
         out.from = Add(out.from, ray.along, part);

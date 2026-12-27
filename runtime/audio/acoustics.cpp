@@ -96,6 +96,7 @@ constexpr float kVisRadius = 0.5f;
 constexpr float kVisThreshold = 0.5f;
 constexpr float kVisRange = 20.0f;
 constexpr float kPathRange = 100.0f;
+constexpr int64_t kYoung = 120;  // milliseconds
 constexpr float kWayFollow = 0.15f;  // a way's place and level follow the latest result more slowly: ways switch
 
 int64_t NowMs() {
@@ -121,6 +122,7 @@ struct Sound {
     // the pathing's last answer and where the listener and the sound were when it last changed (a stale answer)
     float way_sh[4] = {};
     float way_ear[3] = {}, way_src[3] = {};
+    int64_t began = 0;  // when it was first mixed
 };
 
 std::mutex g_mutex;  // the members below
@@ -1768,6 +1770,7 @@ bool Gains(uint32_t id, const float pos[3], const float listener[3], float out[3
     std::memcpy(g_listener_raw, listener, sizeof g_listener_raw);
     ToLevel(listener, g_listener);
     sound.seen = NowMs();
+    if (!sound.began) sound.began = sound.seen;
     if (!g_on || g_state < 0 || !g_scene) {
         std::fill(sound.heard, sound.heard + 3, 1.0f);  // switched back on, it eases in from whole
         return false;
@@ -1796,19 +1799,22 @@ bool Way(uint32_t id, float pos[3], float gain[3]) {
     if (it == g_sounds.end() || !g_on || g_state < 0 || !g_scene) return false;
     Sound& sound = it->second;
     bool way = sound.way;
-    float strength = way && Heard(NowMs()) ? float(g_strength) : 0.0f;
+    int64_t now = NowMs();
+    float strength = way && Heard(now) ? float(g_strength) : 0.0f;
+    // a sound just begun takes up its way as fast as the walls take it: a shot is mostly over before it would follow
+    float follow = now - sound.began < kYoung ? kFollow : kWayFollow;
     if (way) {
         // where it comes from follows the latest result too: a way that switches doorways swings across
         for (int k = 0; k < 3; k++) {
             if (!sound.way_placed) sound.way_at[k] = sound.way_from[k];
-            sound.way_at[k] += (sound.way_from[k] - sound.way_at[k]) * kWayFollow;
+            sound.way_at[k] += (sound.way_from[k] - sound.way_at[k]) * follow;
         }
         sound.way_placed = true;
     }
     bool any = false;
     for (int b = 0; b < 3; b++) {
         float want = way ? std::min(1.0f, 2 * strength) * sound.way_gain[b] : 0.0f;  // whole from half strength
-        sound.way_heard[b] += (want - sound.way_heard[b]) * kWayFollow;
+        sound.way_heard[b] += (want - sound.way_heard[b]) * follow;
         if (sound.way_heard[b] < 1e-4f) sound.way_heard[b] = 0;
         gain[b] = sound.way_heard[b];
         any = any || gain[b] > 0;
