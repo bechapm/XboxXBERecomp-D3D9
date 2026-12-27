@@ -758,6 +758,16 @@ void HandBends(bends::Level& rays, const std::vector<IPLVector3>& vertices, cons
                        {}});
         std::copy_n(materials[size_t(material[t])].absorption, 3, out.back().absorbs);
     }
+    // for tools/waytest: the level's triangles as the rays have them, a file a level
+    if (const char* folder = std::getenv("XBE_ACOUSTICS_DUMP")) {
+        static int levels = 0;
+        std::string path = std::string(folder) + "/level" + std::to_string(++levels) + ".tris";
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(out.data(), sizeof out[0], out.size(), f);
+            std::fclose(f);
+            LOGR("acoustics: %zu triangles written to %s", out.size(), path.c_str());
+        }
+    }
     rays.Build(std::move(out));
 }
 void HandDoors(bends::Level& rays, const std::vector<Door>& doors, float meters) {
