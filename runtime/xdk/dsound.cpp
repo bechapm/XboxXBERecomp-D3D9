@@ -181,6 +181,10 @@ struct Voice {
     float split[kMaxChannels][4] = {};
     float body = -1;  // seconds of it before the echo recorded into it, none known under 0 (SetRecordedTails)
     uint32_t key = 0;  // SampleKey, at its last Play
+    // its amplitude envelope (DSENVELOPEDESC) and the output frames since it began, off at mode 0
+    struct {
+        uint32_t mode = 0, delay = 0, attack = 0, hold = 0, decay = 0, sustain = 255, at = 0;
+    } eg;
     // ADPCM block cache: the block read last and the one read before it, a frame between two blocks reads both
     int64_t block[2] = {-1, -1};
     uint8_t last = 0;  // decoded[last] holds block[last]
@@ -679,6 +683,26 @@ float TailGain(float seconds, float body, float kept) {
     return std::pow(10.0f, -(seconds - body) * kTailFall * (1 - kept) / 20.0f);
 }
 
+// A voice's amplitude envelope `at` output frames after it began. Its stages are in blocks of 512 frames and run as the
+// voice processor runs them: silent through the delay, up in a straight line, held, then falling by an even number of
+// dB to the sustain level, 255 whole. The release belongs to StopEx, which stops at once
+float Envelope(uint32_t mode, uint32_t delay, uint32_t attack, uint32_t hold, uint32_t decay, uint32_t sustain, uint32_t at) {
+    constexpr uint32_t kBlock = 512;
+    if (mode <= 1) {  // DSEG_MODE_DELAY: from the start, DSEG_MODE_ATTACK 2 and DSEG_MODE_HOLD 3 skip what is before them
+        if (at < delay * kBlock) return 0;
+        at -= delay * kBlock;
+    }
+    if (mode <= 2) {
+        if (at < attack * kBlock) return float(at) / float(attack * kBlock);
+        at -= attack * kBlock;
+    }
+    if (at < hold * kBlock) return 1;
+    at -= hold * kBlock;
+    float level = float(std::min(sustain, 255u)) / 255.0f;
+    if (!decay || level >= 1) return level;
+    return std::max(level, std::pow(0.99988799f, float(at) / 32 * 4096 / float(decay)));
+}
+
 // A flat background stream heard from far points in the level (audio/acoustics.h, SetFar): the stream's last two
 // seconds, and each point's hearing of it, a third of a second after the one before so the points are not one sound
 // in the middle of the head. The output thread alone renders
@@ -850,6 +874,10 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
         }
         if (kept < 1) {
             float gain = TailGain(float(cursor->f) / float(v.rate), v.body, kept);
+            for (uint32_t c = 0; c < channels; c++) row[c] *= gain;
+        }
+        if (v.eg.mode) {
+            float gain = Envelope(v.eg.mode, v.eg.delay, v.eg.attack, v.eg.hold, v.eg.decay, v.eg.sustain, v.eg.at++);
             for (uint32_t c = 0; c < channels; c++) row[c] *= gain;
         }
         if (detour) dry[i] = row[0];
@@ -1598,6 +1626,7 @@ BUFFER(Play, 4) {
         return e && *e && std::strcmp(e, "0") != 0;
     }();
     if (s_keys) LOGR("dsound: play s%08X, %u bytes%s", v.key, v.bytes, a[3] & 1 ? ", looped" : "");
+    if (!v.playing || a[3] & 2) v.eg.at = 0;
     v.playing = true;
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
@@ -1619,8 +1648,18 @@ BUFFER(Pause, 2) {
     v.sync = a[1] == 2;
     return 0;
 }
-// envelopes are not played
-BUFFER(SetEG, 2) { return 0; }
+// (this, DSENVELOPEDESC*): which one, mode, delay, attack, hold, decay, release, sustain, pitch scale, filter cutoff.
+// 1 is the amplitude's; the other, for the pitch and the filter, is not played
+BUFFER(SetEG, 2) {
+    if (!a[1] || R32(a[1]) != 1) return 0;
+    v.eg.mode = R32(a[1] + 4);
+    v.eg.delay = R32(a[1] + 8);
+    v.eg.attack = R32(a[1] + 12);
+    v.eg.hold = R32(a[1] + 16);
+    v.eg.decay = R32(a[1] + 20);
+    v.eg.sustain = R32(a[1] + 28);
+    return 0;
+}
 // (this, start, length) in bytes, 0 length plays to the end. The loop becomes the whole region.
 BUFFER(SetPlayRegion, 3) {
     if (a[1] > v.bytes || a[2] > v.bytes - a[1]) return 0x88780032u;  // DSERR_INVALIDCALL
