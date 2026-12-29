@@ -241,6 +241,7 @@ struct Geometry {
     uint32_t first_index = 0;       // in the index buffer
     const void* indices = nullptr;  // the indices, rebased to 0, for the mods
     uint32_t index_bytes = 0, index_count = 0;
+    bool reversed = false;          // indices made here for a draw without any, its triangles the other way round
 };
 
 // a draw's shaders: a vertex program, Direct3D 9's fixed function pipeline, or the generator's fixed function shaders
@@ -2680,6 +2681,7 @@ bool D3D9Backend::DrawGeometry(const Assembled& a, const std::vector<DeclElement
         vb_->Unlock();
         dev_->SetStreamSource(a.buffer_count, vb_.Get(), at, conv_stride);
     }
+    g = {};  // a draw made twice (PlainTakeOver) keeps nothing of the first
     g.type = PrimitiveType(a);
     bool flip = flip_winding_;
     flip_winding_ = false;
@@ -2712,6 +2714,7 @@ bool D3D9Backend::DrawGeometry(const Assembled& a, const std::vector<DeclElement
         ib16_->Unlock();
         g.indices = index_copy_.data();
         g.indexed = true;
+        g.reversed = true;
         g.first_index = ib16_at_ / 2;
         g.index_bytes = 2;
         g.index_count = n + more;
@@ -2944,6 +2947,9 @@ bool D3D9Backend::PlainTakeOver(const State& s, const Assembled& a, DrawShaders&
     BuildDeclaration(s, a, sh, el, decode, conv_stride);
     IDirect3DVertexDeclaration9* decl = EnsureDeclaration(el);
     sh.vs = EnsureVertexShader(s, a, sh, decode);
+    // made again as it was made: a strip without indices was given reversed ones, one more than its vertices. Made
+    // without them but still drawn through them, it lost its last triangle (one in every ring of a round strip)
+    flip_winding_ = g.reversed;
     if (!decl || !sh.vs || !DrawGeometry(a, el, conv_stride, g)) {
         counts_.shader++;
         return false;
