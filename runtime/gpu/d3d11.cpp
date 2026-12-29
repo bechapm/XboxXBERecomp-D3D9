@@ -32,6 +32,7 @@
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "core/testdrive.h"
 #include "gpu/backend_common.h"
 #include "gpu/capture.h"
 #include "gpu/render_hooks.h"
@@ -1978,6 +1979,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     };
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
+    testdrive::CountDraw();
     if (cap_.file) CapStep(s.rt);
     if (DepthCopy(s)) return;
     DrawEnd draw_end{hooks_};
@@ -2586,6 +2588,12 @@ void D3D11Backend::Present(const Surface& front) {
     CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
+    if (testdrive::SnapDue()) {
+        kernel::HostPicture pic;
+        if (ReadPicture(mem::VirtualFromPhysical(front.data), pic)) testdrive::Snap(pic.w, pic.h, pic.px.data(), pic.w * 4);
+        else testdrive::Snap(0, 0, nullptr, 0);
+    }
+    testdrive::Presented();
 }
 
 void D3D11Backend::ApplySettings() {

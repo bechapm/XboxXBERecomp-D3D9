@@ -27,6 +27,7 @@
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "core/testdrive.h"
 #include "gpu/backend_common.h"
 #include "gpu/capture.h"
 #include "gpu/render_hooks.h"
@@ -3053,6 +3054,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     };
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
+    testdrive::CountDraw();
     if (cap_.file) CapStep(s.rt);
     if (DepthCopy(s)) return;
     DrawEnd draw_end{hooks_};
@@ -3758,6 +3760,12 @@ void VulkanBackend::Present(const Surface& front) {
     if (diag::Perf()) LogPerf();
     ApplySettings();
     if (cache_unsaved_ && std::chrono::steady_clock::now() - cache_t_.load() > kCacheIdle) SavePipelineCache();
+    if (testdrive::SnapDue()) {
+        kernel::HostPicture pic;
+        if (ReadPicture(mem::VirtualFromPhysical(front.data), pic)) testdrive::Snap(pic.w, pic.h, pic.px.data(), pic.w * 4);
+        else testdrive::Snap(0, 0, nullptr, 0);
+    }
+    testdrive::Presented();
 }
 
 // the slot is not reused before the caller's wait: the title runs at most one present ahead
