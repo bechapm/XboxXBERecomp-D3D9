@@ -20,4 +20,7 @@ bool SkinnedMeshes();
 void DrawSkinned(const gpu::SkinnedMesh& m);
 inline std::atomic<bool> g_skinned_meshes{false};  // what the mods asked
 
+// n values for the render hooks' Command, reached in order with the draws made before and after
+void Post(uint32_t id, const float* p = nullptr, uint32_t n = 0);
+
 }  // namespace d3d

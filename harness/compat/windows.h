@@ -1,6 +1,10 @@
 #pragma once
 // harness only: the Win32 names portable runtime and game files touch
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
 
 typedef long HRESULT;
 typedef void* HANDLE;
@@ -35,3 +39,22 @@ inline HWND GetForegroundWindow() { return nullptr; }
 // no desktop to show a message on: the text goes nowhere, the caller logs it as well
 enum : UINT { MB_ICONERROR = 0x10, MB_TOPMOST = 0x40000 };
 inline int MessageBoxW(HWND, const wchar_t*, const wchar_t*, UINT) { return 1; }
+
+struct SYSTEMTIME {
+    uint16_t wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+};
+inline void GetLocalTime(SYSTEMTIME* t) {
+    std::time_t now = std::time(nullptr);
+    std::tm l{};
+    localtime_r(&now, &l);
+    *t = {uint16_t(l.tm_year + 1900), uint16_t(l.tm_mon + 1), uint16_t(l.tm_wday), uint16_t(l.tm_mday),
+          uint16_t(l.tm_hour), uint16_t(l.tm_min), uint16_t(l.tm_sec), 0};
+}
+// a path's own characters are narrow here, and so is the mode
+inline std::FILE* _wfopen(const char* path, const wchar_t* mode) {
+    return std::fopen(path, std::filesystem::path(mode).string().c_str());
+}
+inline uint64_t GetTickCount64() {
+    using namespace std::chrono;
+    return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}

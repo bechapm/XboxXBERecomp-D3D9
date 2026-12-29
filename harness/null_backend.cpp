@@ -133,6 +133,10 @@ private:
 }  // namespace
 
 std::unique_ptr<Backend> CreateBackend() { return std::make_unique<NullBackend>(); }
-std::unique_ptr<Backend> CreateD3D9Backend() { return std::make_unique<NullBackend>(); }
+std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
+app::Renderer Renderer(app::Renderer setting) { return setting; }
+// the title's thread draws: d3d8.cpp is built with XBE_RENDER_THREAD=0, but names these
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) { return inner; }
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer) { return inner; }
 
 }  // namespace gpu

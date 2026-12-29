@@ -840,7 +840,7 @@ private:
     uint32_t RingVertices(const void* src, uint32_t bytes, void** write = nullptr);
     float TargetScale() const;
     bool ScreenSized(uint32_t gw, uint32_t gh) const { return gw == guest_w_ && gh == guest_h_; }
-    float RenderTargetShift(const State& s, const DrawShaders& sh) const;
+    float RenderTargetShift() const;
     // visibility tests
     IDirect3DQuery9* BeginCountedDraw(const State& s);
     void EndCountedDraw(IDirect3DQuery9* q);
@@ -2255,6 +2255,8 @@ IDirect3DVertexShader9* D3D9Backend::EnsureVertexShader(const State& s, const As
     if (it != vshaders_.end()) return it->second.Get();
     std::string src = sh.prog ? VertexProgramHlsl(s.vs->program, a.regs, decode, &sh.usages)
                               : FixedVertexHlsl(a.regs, a.pretransformed, decode, sh.fk);
+    // without c-37 the positions are the console's own, half a pixel right and down of every other draw here
+    if (sh.prog && !ReadsViewportOffset(s.vs->program)) src = UnoffsetHlsl(std::move(src));
     if (sh.sprite) src = SpriteSizeHlsl(std::move(src));
     ComPtr<IDirect3DVertexShader9> vs;
     if (ID3DBlob* code = Compile(src, "vs_3_0");
@@ -2284,12 +2286,9 @@ float D3D9Backend::TargetScale() const {
     return float(t->h) / float(t->gh);  // down: across, a target at the picture's shape has more
 }
 
-// the XDK's screen space offset puts the console's positions half a pixel right and down of the host's, unless a
-// program writes them without c-37; render target reads move back that far (TexUv)
-float D3D9Backend::RenderTargetShift(const State& s, const DrawShaders& sh) const {
-    bool offset = !sh.prog || ReadsViewportOffset(s.vs->program);
-    return offset ? -0.5f * TargetScale() : 0.0f;
-}
+// the XDK's screen space offset puts the console's positions half a pixel right and down of the host's; render target
+// reads move back that far (TexUv)
+float D3D9Backend::RenderTargetShift() const { return -0.5f * TargetScale(); }
 
 // blend, depth, stencil and rasterizer state, as the D3D12 renderer keys its pipelines
 void D3D9Backend::SetOutputState(const State& s, const Assembled& a, bool ffp) {
@@ -2564,7 +2563,7 @@ void D3D9Backend::SetShaderConstants(const State& s, const DrawShaders& sh, cons
                 c.spread[i][2] = n;
             }
         }
-        if (stages.rt[i]) c.rtshift[i] = RenderTargetShift(s, sh);
+        if (stages.rt[i]) c.rtshift[i] = RenderTargetShift();
         const auto& t = s.tss[size_t(i)];
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
         c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
@@ -2577,7 +2576,7 @@ void D3D9Backend::SetShaderConstants(const State& s, const DrawShaders& sh, cons
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
     }
-    constexpr uint32_t kDrawRegs = sizeof(DrawConstants) / 16;
+    constexpr uint32_t kDrawRegs = offsetof(DrawConstants, place) / 16;  // surf to zparams
     constexpr uint32_t kProgramDrawRegs = offsetof(DrawConstants, wv) / 16;  // surf to spread
     if (sh.prog) {
         dev_->SetVertexShaderConstantF(0, s.vsc[0].data(), UINT(s.vsc.size()));
@@ -3816,7 +3815,10 @@ void D3D9Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t c
     }
     // FILL's edges move vertices apart, which only the shaders do
     sh.ffp = !sh.prog && !place_.bleed && FixedFunctionDraws(s, a, stages);
-    if (!sh.prog) sh.fk = MakeFixedKey(s);
+    if (!sh.prog) {
+        sh.fk = MakeFixedKey(s);
+        sh.fk.screen = 0;  // the depth buffer here holds z / w: no positions to match in console units
+    }
     if (sh.prog) {
         if (!s.vs->hash) s.vs->hash = Hash(s.vs->program.data(), s.vs->program.size() * 4) | 1;
         sh.usages = ProgramUsages(s, a.regs);
