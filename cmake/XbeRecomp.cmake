@@ -23,18 +23,23 @@ set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
 # guest threads read the pads, which SDL's debug-only main thread checks reject
 set(SDL_ASSERTIONS release CACHE STRING "" FORCE)
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.16 GIT_SHALLOW TRUE)
-# the Vulkan renderer loads vulkan-1.dll at run time: the headers alone
-FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.304
-    GIT_SHALLOW TRUE)
-# DXC as Microsoft releases it: SPIR-V for Vulkan, which the Windows SDK's build leaves out
-FetchContent_Declare(dxc
-    URL https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/dxc_2025_07_14.zip
-    URL_HASH SHA256=9ad895a6b039e3a8f8c22a1009f866800b840a74b50db9218d13319e215ea8a4
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-FetchContent_MakeAvailable(zydis tomlplusplus imgui SDL3 vulkan_headers dxc)
-# the shader compiler the Vulkan renderer runs, dxcompiler.dll and dxil.dll: the release's unless XBE_DXC_DIR says
-if(NOT XBE_DXC_DIR)
-    set(XBE_DXC_DIR ${dxc_SOURCE_DIR}/bin/x64)
+FetchContent_MakeAvailable(zydis tomlplusplus imgui SDL3)
+# off, a build has no Vulkan renderer and fetches neither its headers nor its shader compiler
+option(XBE_VULKAN "Build the Vulkan renderer" OFF)
+if(XBE_VULKAN)
+    # it loads vulkan-1.dll at run time: the headers alone
+    FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.304
+        GIT_SHALLOW TRUE)
+    # DXC as Microsoft releases it: SPIR-V for Vulkan, which the Windows SDK's build leaves out
+    FetchContent_Declare(dxc
+        URL https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/dxc_2025_07_14.zip
+        URL_HASH SHA256=9ad895a6b039e3a8f8c22a1009f866800b840a74b50db9218d13319e215ea8a4
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(vulkan_headers dxc)
+    # the shader compiler it runs, dxcompiler.dll and dxil.dll: the release's unless XBE_DXC_DIR says
+    if(NOT XBE_DXC_DIR)
+        set(XBE_DXC_DIR ${dxc_SOURCE_DIR}/bin/x64)
+    endif()
 endif()
 
 # code the game reached that xbe_recomp had missed, left beside the executable by the last run: config keeps it
@@ -139,10 +144,14 @@ set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_dx9.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
 
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
+if(XBE_VULKAN)
+    list(APPEND XBE_IMGUI_SOURCES ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+else()
+    list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/gpu/(vulkan|vulkan_api|spirv)\\.cpp$")
+endif()
 # SDL's headers go to the input code alone (it is linked LINK_ONLY)
 set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 # a library for what only some games use, the rest never link it
@@ -222,13 +231,17 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime ${GEN})
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR})
     target_compile_options(${target} PRIVATE -fno-strict-aliasing)
-    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
-    target_link_libraries(${target} PRIVATE xbe_optional tomlplusplus::tomlplusplus Vulkan::Headers $<LINK_ONLY:SDL3::SDL3-static> d3d11 d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
+    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(${target} PRIVATE xbe_optional tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d11 d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
     target_link_libraries(${target} PRIVATE ${GEN}/code.lib delayimp)
     target_link_options(${target} PRIVATE -fuse-ld=lld -g -Wl,/delayload:${target}.dll)
-    add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_DXC_DIR}/dxcompiler.dll ${XBE_DXC_DIR}/dxil.dll
-                $<TARGET_FILE_DIR:${target}>)
+    if(XBE_VULKAN)
+        target_compile_definitions(${target} PRIVATE XBE_VULKAN IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
+        target_link_libraries(${target} PRIVATE Vulkan::Headers)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_DXC_DIR}/dxcompiler.dll ${XBE_DXC_DIR}/dxil.dll
+                    $<TARGET_FILE_DIR:${target}>)
+    endif()
     if(EXISTS ${XBE_STEAM_AUDIO_DIR}/phonon.dll)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_STEAM_AUDIO_DIR}/phonon.dll

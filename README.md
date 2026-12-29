@@ -79,7 +79,7 @@ Signatures only store the length and hash of each function, never any library co
 - **Colour Blind Mode** - Adjusts the colours for Protanopia, Deuteranopia or Tritanopia.
 
 ### Graphics
-- **Renderer** - Choose between DirectX 12, DirectX 11 and Vulkan, which can be switched while the game is running. Defaults to the best one for your PC, and falls back to another if it fails to start.
+- **Renderer** - Choose between DirectX 12, DirectX 11 and Vulkan, which can be switched while the game is running. Defaults to the best one for your PC, and falls back to another if it fails to start. Vulkan is built only with the CMake option `XBE_VULKAN`, which downloads its headers and shader compiler.
 - **Multisample Antialiasing (MSAA)** - Enables 2x, 4x or 8x MSAA to smooth jagged edges while preserving a sharp image.
 - **Anisotropic Filtering** - Forces the selected anisotropic filtering level on all textures.
 - **Native Direct3D 9 Renderer** - Draws with Direct3D 9 instead when `renderer = "d3d9"` is in the settings file, using its fixed function pipeline wherever it matches the Xbox, for tools that hook Direct3D 9 such as RTX Remix. See [docs/d3d9.md](docs/d3d9.md).

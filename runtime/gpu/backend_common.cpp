@@ -1018,12 +1018,25 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
     fclose(f);
 }
 
-app::Renderer Renderer(app::Renderer setting) { return setting; }
+app::Renderer Renderer(app::Renderer setting) {
+#ifndef XBE_VULKAN
+    // a build without the Vulkan renderer (XBE_VULKAN in cmake/XbeRecomp.cmake)
+    static const bool d3d12 = D3D12Supported();
+    if (setting == app::Renderer::Vulkan) return d3d12 ? app::Renderer::D3D12 : app::Renderer::D3D11;
+#endif
+    return setting;
+}
+
+#ifndef XBE_VULKAN
+bool VulkanSupported() { return false; }
+#endif
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
     switch (Renderer(setting)) {
         case app::Renderer::D3D11: return CreateD3D11Backend();
+#ifdef XBE_VULKAN
         case app::Renderer::Vulkan: return CreateVulkanBackend();
+#endif
         case app::Renderer::D3D9: return CreateD3D9Backend();
         default: return CreateBackend();
     }
