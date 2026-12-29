@@ -1,5 +1,6 @@
-// The game in assets: its files, or a disc image (.iso) with this executable's xbe on it. The xbe must be the one
-// this executable was recompiled from; another release's would run its own data under this code.
+// The game in its folder, assets unless the config's [xbe] path names another: its files, or a disc image (.iso) with
+// this executable's xbe on it. The xbe must be the one this executable was recompiled from; another release's would run
+// its own data under this code.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <fstream>
+#include <string_view>
 
 #include "app/app.h"
 #include "core/log.h"
@@ -26,16 +28,24 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// assets beside the exe or in any folder above it (the build output)
+// the game folder beside the exe or in any folder above it (the build output)
 fs::path FindAssets() {
     auto dir = ExeDir();
     std::error_code ec;
     for (int i = 0; i < 6; i++) {
-        if (fs::is_directory(dir / "assets", ec)) return dir / "assets";
+        if (fs::is_directory(dir / IMAGE_ASSETS, ec)) return dir / IMAGE_ASSETS;
         if (!dir.has_parent_path() || dir.parent_path() == dir) break;
         dir = dir.parent_path();
     }
     return {};
+}
+
+// the xbe this executable was recompiled from, or another release of it with its own config
+bool Runs(const std::string& sha) {
+    if (sha == kImageSha1) return true;
+    for (auto& [xbe, release] : kGame.releases)
+        if (std::string_view(xbe) == IMAGE_XBE && sha == release) return true;
+    return false;
 }
 
 bool ReadHostFile(const fs::path& path, std::vector<uint8_t>& out) {
@@ -79,7 +89,7 @@ bool FindGame(GameFiles& game) {
     fs::path other_name;
     auto consider = [&](const fs::path& name, std::vector<uint8_t> xbe, std::unique_ptr<kernel::Disc> disc) {
         std::string sha = Sha1(xbe);
-        bool match = sha == kImageSha1;
+        bool match = Runs(sha);
         LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XBE, name.string().c_str(), sha.c_str(), match ? "" : ", another release");
         if (match) {
             game = {assets, std::move(xbe)};

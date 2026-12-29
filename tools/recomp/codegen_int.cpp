@@ -415,13 +415,17 @@ bool CodeGen::EmitInteger(uint32_t va, const ZydisDecodedInstruction& in, const 
         case ZYDIS_MNEMONIC_CLD: Line("\tctx.df = 0;"); return true;
         case ZYDIS_MNEMONIC_STD: Line("\tctx.df = 1;"); return true;
 
-        case ZYDIS_MNEMONIC_PUSH:
-            if (ops[0].size == 16 && ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        case ZYDIS_MNEMONIC_PUSH: {
+            // push ds, es, fs, gs moves esp by 4 in 32 bit code, as the matching pop does
+            bool sreg = ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value >= ZYDIS_REGISTER_ES &&
+                        ops[0].reg.value <= ZYDIS_REGISTER_GS;
+            if (ops[0].size == 16 && ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE && !sreg) {
                 emit(F("uint16_t v = (uint16_t)(%s); ctx.esp -= 2; X86_MEM16(ctx.esp) = v;", Read(ops[0], ea).c_str()));
             } else {
                 emit(F("uint32_t v = (uint32_t)(%s); X86_PUSH32(v);", Read(ops[0], ea).c_str()));
             }
             return true;
+        }
         case ZYDIS_MNEMONIC_POP:
             if (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value >= ZYDIS_REGISTER_ES && ops[0].reg.value <= ZYDIS_REGISTER_GS) {
                 Line("\tctx.esp += 4;");
@@ -442,6 +446,18 @@ bool CodeGen::EmitInteger(uint32_t va, const ZydisDecodedInstruction& in, const 
         case ZYDIS_MNEMONIC_POPAD:
             Line("\t{ uint32_t s = ctx.esp; ctx.edi = X86_MEM32(s); ctx.esi = X86_MEM32(s + 4); ctx.ebp = X86_MEM32(s + 8); "
                  "ctx.ebx = X86_MEM32(s + 16); ctx.edx = X86_MEM32(s + 20); ctx.ecx = X86_MEM32(s + 24); ctx.eax = X86_MEM32(s + 28); ctx.esp = s + 32; }");
+            return true;
+        case ZYDIS_MNEMONIC_PUSHA:  // 16 bit: the low halves, the upper halves stay
+            Line("\t{ uint32_t s = ctx.esp; X86_MEM16(s - 2) = (uint16_t)ctx.eax; X86_MEM16(s - 4) = (uint16_t)ctx.ecx; "
+                 "X86_MEM16(s - 6) = (uint16_t)ctx.edx; X86_MEM16(s - 8) = (uint16_t)ctx.ebx; X86_MEM16(s - 10) = (uint16_t)s; "
+                 "X86_MEM16(s - 12) = (uint16_t)ctx.ebp; X86_MEM16(s - 14) = (uint16_t)ctx.esi; X86_MEM16(s - 16) = (uint16_t)ctx.edi; "
+                 "ctx.esp = s - 16; }");
+            return true;
+        case ZYDIS_MNEMONIC_POPA:
+            Line("\t{ uint32_t s = ctx.esp; ctx.edi = (ctx.edi & 0xFFFF0000u) | X86_MEM16(s); ctx.esi = (ctx.esi & 0xFFFF0000u) | X86_MEM16(s + 2); "
+                 "ctx.ebp = (ctx.ebp & 0xFFFF0000u) | X86_MEM16(s + 4); ctx.ebx = (ctx.ebx & 0xFFFF0000u) | X86_MEM16(s + 8); "
+                 "ctx.edx = (ctx.edx & 0xFFFF0000u) | X86_MEM16(s + 10); ctx.ecx = (ctx.ecx & 0xFFFF0000u) | X86_MEM16(s + 12); "
+                 "ctx.eax = (ctx.eax & 0xFFFF0000u) | X86_MEM16(s + 14); ctx.esp = s + 16; }");
             return true;
         case ZYDIS_MNEMONIC_PUSHFD:  // bit 1 always reads 1, IF (0x200) always set, AC and ID kept in xflags
             Line("\tX86_PUSH32(cf | 2u | pf << 2 | zf << 6 | sf << 7 | 0x200u | ctx.df << 10 | of << 11 | ctx.xflags);");
@@ -468,11 +484,18 @@ bool CodeGen::EmitInteger(uint32_t va, const ZydisDecodedInstruction& in, const 
             Line("\tx86_cpuid(ctx);");
             return true;
         case ZYDIS_MNEMONIC_INT3:
+            if (an_.AfterDebugService(va)) return true;
+            [[fallthrough]];
         case ZYDIS_MNEMONIC_UD2:
         case ZYDIS_MNEMONIC_HLT:
             Line(F("\tx86_trap(ctx, 0x%X, \"%s\");", va, ZydisMnemonicGetString(m)));
             return true;
         case ZYDIS_MNEMONIC_INT:
+            if (ops[0].imm.value.u == 0x2D) {
+                Line("\tx86_debug_service(ctx);");
+                return true;
+            }
+            [[fallthrough]];
         case ZYDIS_MNEMONIC_IN:
         case ZYDIS_MNEMONIC_OUT:
         case ZYDIS_MNEMONIC_CLI:

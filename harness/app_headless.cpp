@@ -4,11 +4,13 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "app/app.h"
 
 namespace app {
 
+Renderer DefaultRenderer() { return Renderer::D3D12; }  // the harness draws nothing with it
 Settings& Get() {
     static Settings s;
     return s;
@@ -23,6 +25,8 @@ float RenderScale(uint32_t) { return 1.0f; }
 bool Widescreen() { return true; }
 float PictureAspect() { return 4.0f / 3; }
 float HorPlus() { return 1.0f; }
+bool SizeAtStart() { return false; }
+void SetSizeAtStart(bool) {}
 
 std::filesystem::path ExeDir() {
     static const std::filesystem::path dir = std::filesystem::current_path();
@@ -50,6 +54,10 @@ std::recursive_mutex& UiLock() {
     return m;
 }
 
-void Pace() {}
+void LoadUiFont(std::vector<uint8_t>) {}
+void LoadUiFont(PictureFont) {}
+
+void Pace(uint32_t) {}
+void WaitForFocus() {}
 
 }  // namespace app

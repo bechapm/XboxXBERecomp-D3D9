@@ -54,6 +54,12 @@ bool Analysis::Decode(uint32_t va, ZydisDecodedInstruction& insn, ZydisDecodedOp
     return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec_, p, std::min<uint32_t>(avail, 15), &insn, ops));
 }
 
+bool Analysis::AfterDebugService(uint32_t va) const {
+    uint32_t avail = 0;
+    const uint8_t* p = Bytes(va - 2, avail);
+    return p && avail >= 3 && p[0] == 0xCD && p[1] == 0x2D && p[2] == 0xCC;
+}
+
 bool Analysis::ReadTable(uint32_t jmp_va, const ZydisDecodedOperand& mem, JumpTable& jt) {
     jt.insn = jmp_va;
     jt.table = uint32_t(mem.mem.disp.value);
@@ -132,6 +138,8 @@ bool Analysis::DecodeFlow(uint32_t va, Insn& out, JumpTable* jt) {
         out.target = uint32_t(va + in.length + ops[0].imm.value.s);
     } else if (m == ZYDIS_MNEMONIC_RET) {
         out.flow = Flow::Ret;
+    } else if (m == ZYDIS_MNEMONIC_INT3 && AfterDebugService(va)) {
+        out.flow = Flow::Normal;
     } else if (m == ZYDIS_MNEMONIC_IRETD || m == ZYDIS_MNEMONIC_IRET || m == ZYDIS_MNEMONIC_INT3 ||
                m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_UD0 ||
                m == ZYDIS_MNEMONIC_UD1 || m == ZYDIS_MNEMONIC_INTO || m == ZYDIS_MNEMONIC_BOUND) {
@@ -174,7 +182,7 @@ bool Analysis::SledTable(uint32_t jmp_va, const uint32_t* ring, int nring, JumpT
     return !jt.targets.empty();
 }
 
-bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) {
+bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls, bool overlap) {
     struct Pending {
         uint32_t va;
         Insn insn;
@@ -208,7 +216,7 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                 if (trusted) break;
                 return false;
             }
-            if (cover_[va - lo_] != 0 && (!trusted || cover_[va - lo_] == 3)) {
+            if (cover_[va - lo_] != 0 && ((!trusted && !overlap) || cover_[va - lo_] == 3)) {
                 if (trusted) break;
                 return false;
             }
@@ -228,7 +236,7 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                 bool data = false;
                 for (uint32_t i = 0; i < insn.len; i++)
                     data |= !(i && InTail(va + i)) && (!IsCode(va + i) || cover_[va + i - lo_] == 3);
-                if (!trusted) return false;
+                if (!trusted && (!overlap || data)) return false;
                 if (data) break;
             }
             local.push_back({va, insn});
@@ -266,11 +274,15 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                     uint32_t bound = 0;
                     uint32_t byte_table = 0;
                     ZydisRegister byte_idx = ZYDIS_REGISTER_NONE;
+                    bool equality = false;  // the branch after a cmp tests one value, not a range
                     for (int k = 1; k < 4 && k < nring; k++) {
                         uint32_t pa = ring[(nring - 1 - k) & 7];
                         ZydisDecodedInstruction pi;
                         ZydisDecodedOperand po[ZYDIS_MAX_OPERAND_COUNT];
                         if (!Decode(pa, pi, po)) break;
+                        if (pi.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                            equality = pi.mnemonic == ZYDIS_MNEMONIC_JZ || pi.mnemonic == ZYDIS_MNEMONIC_JNZ;
+                        }
                         if (pi.mnemonic == ZYDIS_MNEMONIC_MOVZX && po[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                             ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, po[0].reg.value) == idx &&
                             po[1].type == ZYDIS_OPERAND_TYPE_MEMORY && po[1].size == 8 &&
@@ -280,6 +292,7 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                         }
                         if (pi.mnemonic == ZYDIS_MNEMONIC_CMP && po[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                             po[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                            if (equality) continue;
                             ZydisRegister r = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, po[0].reg.value);
                             if (r == idx || r == byte_idx) bound = uint32_t(po[1].imm.value.u) + 1;
                             break;
@@ -493,6 +506,8 @@ void Analysis::Run() {
     std::deque<uint32_t> q;
     q.push_back(img.entry);
     for (auto& f : cfg.functions) q.push_back(f.first);
+    for (auto& [entry, va] : cfg.missed)
+        if (entry == img.entry) q.push_back(va);
     auto drain = [&] {
         while (!q.empty()) {
             uint32_t f = q.front();
@@ -508,7 +523,8 @@ void Analysis::Run() {
     std::fprintf(stderr, "direct: %zu functions, %zu instructions\n", functions.size(), insns_.size());
     if (cfg.pointer_seeds) SeedPointers();
     if (cfg.gap_fill) GapFill();
-    // immediates that point at code are callbacks: make sure they are entries
+    // immediates that point at code are callbacks: make sure they are entries. A pointer seed or gap fill guess
+    // decoded across one's body first does not disqualify it.
     size_t imm = 0;
     std::vector<uint32_t> extra;
     for (auto& [va, insn] : insns_) {
@@ -533,7 +549,7 @@ void Analysis::Run() {
             imm++;
         } else if (cov == 0) {
             std::vector<uint32_t> calls;
-            if (Walk(v, false, &calls)) {
+            if (Walk(v, false, &calls, true)) {
                 functions.insert(v);
                 imm++;
                 Adopt(calls, false);

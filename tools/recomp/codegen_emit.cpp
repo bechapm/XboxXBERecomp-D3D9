@@ -137,6 +137,58 @@ int CodeGen::RetBytes(const std::vector<uint32_t>& body) const {
     return n;
 }
 
+bool CodeGen::ReadsFlags(uint32_t va, bool ret_reads) const {
+    constexpr uint32_t kFlags = ZYDIS_CPUFLAG_CF | ZYDIS_CPUFLAG_ZF | ZYDIS_CPUFLAG_SF | ZYDIS_CPUFLAG_OF | ZYDIS_CPUFLAG_PF;
+    std::vector<std::pair<uint32_t, uint32_t>> todo{{va, kFlags}};  // where, and the flags not set yet
+    std::set<std::pair<uint32_t, uint32_t>> seen;
+    while (!todo.empty()) {
+        auto [at, left] = todo.back();
+        todo.pop_back();
+        const Insn* i = an_.InsnAt(at);
+        ZydisDecodedInstruction in;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!i || !seen.insert({at, left}).second || !an_.Decode(at, in, ops)) continue;
+        if (i->flow == Flow::Ret && ret_reads) return true;
+        if (const ZydisAccessedFlags* f = in.cpu_flags) {
+            if (f->tested & left) return true;
+            left &= ~(f->modified | f->set_0 | f->set_1 | f->undefined);
+            if (!left) continue;
+        }
+        if (i->flow == Flow::Normal || i->flow == Flow::Jcc) todo.push_back({at + i->len, left});
+        if (i->flow == Flow::Jcc || i->flow == Flow::Jmp || i->flow == Flow::Call) todo.push_back({i->target, left});
+        if (auto jt = an_.jump_tables.find(at); jt != an_.jump_tables.end())
+            for (uint32_t t : jt->second.targets) todo.push_back({t, left});
+    }
+    return false;
+}
+
+// the C runtime's acos and asin test their argument in one function and branch on it in the next
+void CodeGen::FindFlagResults(const std::vector<uint32_t>& funcs) {
+    std::vector<uint32_t> todo;
+    auto add = [&](uint32_t f) {
+        if (an_.functions.count(f) && flag_results_.insert(f).second) todo.push_back(f);
+    };
+    auto scan = [&](uint32_t f, bool result) {
+        for (uint32_t va : an_.Body(f)) {
+            const Insn* i = an_.InsnAt(va);
+            if (!i) continue;
+            uint32_t next = va + i->len;
+            if (i->flow == Flow::Call && ReadsFlags(next, result)) add(i->target);
+            if (!result) continue;
+            if (i->flow == Flow::Jmp || i->flow == Flow::Jcc) add(i->target);
+            if (i->flow == Flow::Normal || i->flow == Flow::Call || i->flow == Flow::Jcc) add(next);
+            if (auto jt = an_.jump_tables.find(va); jt != an_.jump_tables.end())
+                for (uint32_t t : jt->second.targets) add(t);
+        }
+    };
+    for (uint32_t f : funcs) scan(f, false);
+    while (!todo.empty()) {
+        uint32_t f = todo.back();
+        todo.pop_back();
+        scan(f, true);
+    }
+}
+
 bool CodeGen::CheckHooks(const std::vector<uint32_t>& funcs) const {
     bool ok = true;
     auto fail = [&](const Hook& h, uint32_t f, const char* why) {
@@ -184,11 +236,10 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
             return (x.to <= va ? std::string("X86_BARRIER(); ") : std::string()) + Target(x.to);
         };
         Line("\tX86_SAVE_FLAGS();");
-        std::string reload = "cf = ctx.cf; zf = ctx.zf; sf = ctx.sf; of = ctx.of; pf = ctx.pf;";
         if (!h.Returns()) {
-            Line(F("\t%s(ctx, base); %s", h.call.c_str(), reload.c_str()));
+            Line(F("\t%s(ctx, base); %s", h.call.c_str(), kReloadFlags));
         } else {
-            std::string s = F("\t{ bool hook = %s(ctx, base); %s", h.call.c_str(), reload.c_str());
+            std::string s = F("\t{ bool hook = %s(ctx, base); %s", h.call.c_str(), kReloadFlags);
             if (h.on_true.set) s += " if (hook) { " + leave(h.on_true) + " }";
             if (h.on_false.set) s += (h.on_true.set ? " else { " : " if (!hook) { ") + leave(h.on_false) + " }";
             Line(s + " }");
@@ -201,18 +252,39 @@ bool CodeGen::Run() {
     std::vector<uint32_t> funcs(an_.functions.begin(), an_.functions.end());
     std::sort(funcs.begin(), funcs.end());
     if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
+    FindFlagResults(funcs);
 
     // symbols the host binds to by name; one missing from this image gets a placeholder address whose
     // recompiled body traps, so the host override still links
     std::string syms = "#pragma once\n";
     syms += F("#define IMAGE_XBE \"%s\"\n", fs::path(an_.cfg.xbe_path).filename().string().c_str());
+    std::string assets = fs::path(an_.cfg.xbe_path).parent_path().filename().string();
+    if (assets.empty()) assets = "assets";
+    syms += F("#define IMAGE_ASSETS \"%s\"  // the folder the game goes in\n", assets.c_str());
     std::vector<uint32_t> absent;
-    for (auto& [name, va] : an_.cfg.symbols) {
+    std::map<std::string, uint32_t> functions = an_.cfg.symbols;
+    functions.insert(an_.cfg.names.begin(), an_.cfg.names.end());
+    std::string ids;   // [xbe] named: every name, for xdk/hle.h
+    std::string rows;  // and its address in this image, exported as X86Symbols
+    for (auto& [name, va] : functions) {
         uint32_t a = va ? va : 0xFFFF0000u + uint32_t(absent.size());
         if (!va) absent.push_back(a);
         syms += F("#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), a, name.c_str(), va ? 1 : 0);
+        if (!an_.cfg.named) continue;
+        auto [at, fresh] = named_.emplace(a, name);
+        if (!fresh) {
+            std::fprintf(stderr, "[xbe] named: %s and %s are one function, %08X\n", at->second.c_str(), name.c_str(), a);
+            return false;
+        }
+        ids += " \\\n\tX(" + name + ")";
+        rows += F("\t{\"%s\", 0x%Xu},\n", name.c_str(), a);
     }
-    for (auto& [name, va] : an_.cfg.data) syms += F("#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), va, name.c_str(), va ? 1 : 0);
+    for (auto& [name, va] : an_.cfg.data) {
+        syms += F("#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), va, name.c_str(), va ? 1 : 0);
+        ids += " \\\n\tX(" + name + ")";
+        rows += F("\t{\"%s\", 0x%Xu},\n", name.c_str(), va);
+    }
+    if (an_.cfg.named) syms += "#define IMAGE_NAMED 1\n#define IMAGE_SYMBOLS(X)" + ids + "\n";
     for (auto& [name, v] : an_.cfg.layout) syms += F("#define XDK_%s 0x%X\n", name.c_str(), v);
     // argument maps, one X(name, location...) row each; xdk/hle.h makes the table
     if (!an_.cfg.abi.empty()) {
@@ -286,6 +358,7 @@ bool CodeGen::Run() {
     map += "\nconst uint32_t X86Continuations[] = {\n";
     for (uint32_t c : an_.continuations) map += F("\t0x%Xu,\n", c);
     map += "\t0,\n};\n";
+    if (an_.cfg.named) map += "\nconst X86Symbol X86Symbols[] = {\n" + rows + "\t{nullptr, 0},\n};\n";
     for (uint32_t f : absent) {
         map += F("\nX86_FUNC(__imp__%s) { x86_trap(ctx, 0x%Xu, \"not in this image\"); }\n", FuncName(f).c_str(), f);
         map += F("X86_WEAK_FUNC(%s, __imp__%s)\n", FuncName(f).c_str(), FuncName(f).c_str());
@@ -299,6 +372,7 @@ bool CodeGen::Run() {
     std::string aliases;
     for (const char* table : {"X86FuncMappings", "X86Continuations", "X86CodeBase", "X86CodeEnd", "X86EntryPoint"})
         exports += F("    %s DATA\n", table);
+    if (an_.cfg.named) exports += "    X86Symbols DATA\n";
     for (const std::vector<uint32_t>* list : {&funcs, &absent}) {
         for (uint32_t f : *list) {
             std::string name = FuncName(f);

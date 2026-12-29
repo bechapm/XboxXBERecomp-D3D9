@@ -78,6 +78,7 @@ struct File : Object {
     size_t next = 0;
     bool listed = false;
     bool delete_on_close = false;
+    bool writable = true;  // opened with write access; setting the end of file needs it
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
     File() : Object(ObjType::File) {}
     ~File() override {
@@ -283,6 +284,11 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
     return {MatchCase(best->second, parts).string()};
 }
 
+// a bare name with no device is missing in \??, any longer path misses a folder first
+uint32_t Unmapped(const std::string& name) {
+    return Normalize(name).find('\\') == std::string::npos ? kObjectNameNotFound : kObjectPathNotFound;
+}
+
 // the disc image is read only: nothing on it is created, replaced or written
 uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t handle_out, uint32_t iosb, uint32_t disposition,
                     uint32_t options) {
@@ -334,12 +340,13 @@ uint32_t ReadGameFileAt(const std::string& xbox_path, uint64_t pos, void* out, u
     f.read(static_cast<char*>(out), len);
     return uint32_t(f.gcount());
 }
+// FILE_WRITE_DATA, FILE_APPEND_DATA, MAXIMUM_ALLOWED, GENERIC_ALL, GENERIC_WRITE
+constexpr uint32_t kWriteAccess = 0x2 | 0x4 | 0x02000000 | 0x10000000 | 0x40000000;
 
 // exports
 
 KERNEL_EXPORT(190, NtCreateFile, 9) {
     uint32_t handle_out = a[0], access = a[1], attrs = a[2], iosb = a[3], disposition = a[7], options = a[8];
-    (void)access;
     uint32_t root;
     std::string name = ObjectName(attrs, &root);
     Target t = Resolve(name, root);
@@ -347,8 +354,9 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     const std::string& host = t.host;
     if (host.empty()) {
         LOGW("NtCreateFile: no mapping for %s", name.c_str());
-        IoStatus(iosb, kObjectPathNotFound, 0);
-        return kObjectPathNotFound;
+        uint32_t status = Unmapped(name);
+        IoStatus(iosb, status, 0);
+        return status;
     }
     std::error_code ec;
     bool exists = fs::exists(host, ec);
@@ -434,15 +442,21 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     f->xbox = Normalize(name);
     f->fp = fp;
     f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE
+    f->writable = access & kWriteAccess;
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
     LOG_FIRST(400, "open %s", name.c_str());
     return kSuccess;
 }
 
+static FILE* OpenExisting(const fs::path& host) {
+    FILE* fp = std::fopen(host.string().c_str(), "r+b");
+    return fp ? fp : std::fopen(host.string().c_str(), "rb");
+}
+
 KERNEL_EXPORT(202, NtOpenFile, 6) {
     // same as create with FILE_OPEN
-    uint32_t handle_out = a[0], attrs = a[2], iosb = a[3], options = a[5];
+    uint32_t handle_out = a[0], access = a[1], attrs = a[2], iosb = a[3], options = a[5];
     uint32_t root;
     std::string name = ObjectName(attrs, &root);
     Target t = Resolve(name, root);
@@ -452,15 +466,15 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
     if (host.empty() || !fs::exists(host, ec)) {
         LOG_FIRST(200, "missing %s", name.c_str());
         IoStatus(iosb, kObjectNameNotFound, 5);
-        return host.empty() ? kObjectPathNotFound : kObjectNameNotFound;
+        return host.empty() ? Unmapped(name) : kObjectNameNotFound;
     }
     auto f = std::make_shared<File>();
     f->host = host;
     f->xbox = Normalize(name);
     f->dir = fs::is_directory(host, ec);
+    f->writable = access & kWriteAccess;
     if (!f->dir) {
-        f->fp = std::fopen(host.c_str(), "r+b");
-        if (!f->fp) f->fp = std::fopen(host.c_str(), "rb");
+        f->fp = OpenExisting(host);
         if (!f->fp) return kAccessDenied;
     }
     (void)options;
@@ -572,6 +586,8 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
             break;
         case 19:  // allocation: only a size below the end of file cuts it
         case 20:  // end of file
+            // as on the console a read only handle is refused (SetEndOfFile after reading a save)
+            if (!f->writable) return kAccessDenied;
             if (f->fp) {
                 std::lock_guard<std::mutex> lock(f->io);
                 std::fflush(f->fp);
@@ -587,10 +603,17 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
             std::string target = ReadAnsiString(in + 8);
             std::string host = ResolvePath(target, root);
             if (host.empty()) return kObjectPathNotFound;
-            if (f->fp) std::fflush(f->fp);
+            std::lock_guard<std::mutex> lock(f->io);
+            // Windows won't rename a file while we hold it open
+            bool open = f->fp;
+            if (open) std::fclose(f->fp);
             fs::rename(f->host, host, ec);
-            if (ec) return kAccessDenied;
-            f->host = host;
+            if (!ec) f->host = host;
+            if (open) f->fp = OpenExisting(f->host);
+            if (ec) {
+                LOGW("NtSetInformationFile: cannot rename %s to %s", f->xbox.c_str(), target.c_str());
+                return kAccessDenied;
+            }
             break;
         }
         case 4:  // basic, times and attributes are not kept

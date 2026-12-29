@@ -1,7 +1,9 @@
 #include "gpu/shaders.h"
+#include "gpu/texture.h"
 #include "gpu/vertex.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdarg>
@@ -80,6 +82,8 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 rtshift;
     float4 zparams;
     float4 place;
+    float4 attr[16];
+    float4 quadb;
 };
 )";
 
@@ -225,31 +229,42 @@ const char* kMask[16] = {"", "w", "z", "zw", "y", "yw", "yz", "yzw", "x", "xw", 
 const char* kLanes[5] = {"", "x", "xy", "xyz", "xyzw"};  // oFog takes one lane per mask bit, from x
 const char* kOut[16] = {"oPos", "", "", "oD0", "oD1", "oFog", "oPts", "oB0", "oB1", "oT0", "oT1", "oT2", "oT3", "", "", ""};
 
+struct Operand {
+    uint32_t neg, sw[4], reg;
+    uint32_t mux;  // 1 temporary (R12 reads oPos), 2 input, 3 constant
+};
+
 // operand A 0, B 1, C 2
-std::string Src(const Tok& k, int which, uint16_t regs) {
-    uint32_t neg, sw[4], reg, mux;
+Operand ReadOperand(const Tok& k, int which) {
     if (which == 0) {
-        neg = k.f(1, 8, 1);
-        sw[0] = k.f(1, 6, 2), sw[1] = k.f(1, 4, 2), sw[2] = k.f(1, 2, 2), sw[3] = k.f(1, 0, 2);
-        reg = k.f(2, 28, 4), mux = k.f(2, 26, 2);
-    } else if (which == 1) {
-        neg = k.f(2, 25, 1);
-        sw[0] = k.f(2, 23, 2), sw[1] = k.f(2, 21, 2), sw[2] = k.f(2, 19, 2), sw[3] = k.f(2, 17, 2);
-        reg = k.f(2, 13, 4), mux = k.f(2, 11, 2);
-    } else {
-        neg = k.f(2, 10, 1);
-        sw[0] = k.f(2, 8, 2), sw[1] = k.f(2, 6, 2), sw[2] = k.f(2, 4, 2), sw[3] = k.f(2, 2, 2);
-        reg = k.f(2, 0, 2) << 2 | k.f(3, 30, 2), mux = k.f(3, 28, 2);
-        uint32_t ilu = k.f(1, 25, 3);
-        if (ilu >= 2 && ilu <= 6) sw[1] = sw[2] = sw[3] = sw[0];  // scalar ops read x
+        return {k.f(1, 8, 1), {k.f(1, 6, 2), k.f(1, 4, 2), k.f(1, 2, 2), k.f(1, 0, 2)}, k.f(2, 28, 4), k.f(2, 26, 2)};
     }
-    // mux: 1 temporary (R12 reads oPos), 2 input, 3 constant
+    if (which == 1) {
+        return {k.f(2, 25, 1), {k.f(2, 23, 2), k.f(2, 21, 2), k.f(2, 19, 2), k.f(2, 17, 2)}, k.f(2, 13, 4), k.f(2, 11, 2)};
+    }
+    uint32_t reg = k.f(2, 0, 2) << 2 | k.f(3, 30, 2);
+    Operand c{k.f(2, 10, 1), {k.f(2, 8, 2), k.f(2, 6, 2), k.f(2, 4, 2), k.f(2, 2, 2)}, reg, k.f(3, 28, 2)};
+    uint32_t ilu = k.f(1, 25, 3);
+    if (ilu >= 2 && ilu <= 6) c.sw[1] = c.sw[2] = c.sw[3] = c.sw[0];  // scalar ops read x
+    return c;
+}
+
+// input register r where the draw supplies none: the title's last value for it. Shader Model 3 has no registers left
+// for them and takes the start values
+std::string Attribute(uint32_t r) {
+    if (!g_shader_model3) return F("attr[%u]", r);
+    const auto start = UnsetAttributes()[r];
+    return F("float4(%g,%g,%g,%g)", start[0], start[1], start[2], start[3]);
+}
+
+std::string Src(const Tok& k, int which, uint16_t regs) {
+    auto [neg, sw, reg, mux] = ReadOperand(k, which);
     std::string base;
     if (mux == 1) {
         base = reg == 12 ? "oPos" : F("R%u", reg);
     } else if (mux == 2) {
         uint32_t v = k.f(1, 9, 4);
-        base = (regs >> v) & 1 ? F("i.v%u", v) : (v == 3 ? "float4(1,1,1,1)" : "float4(0,0,0,1)");
+        base = (regs >> v) & 1 ? F("i.v%u", v) : Attribute(v);
     } else {
         uint32_t cr = k.f(1, 13, 8);
         base = k.f(3, 1, 1) ? F("c[clamp(a0 + %u, 0, 191)]", cr) : F("c[%u]", cr);
@@ -351,7 +366,8 @@ std::string VsInputs(uint16_t regs, uint64_t decode, const InputUsages* usages) 
 const char* kVsEpilogue = R"(
     VOut o;
     precise float4 p = oPos;
-    p.w = magclamp(p.w);
+    // w 0 is screen space; clamped to 2^-64 its clip coordinates near 1e-20 lose draws on AMD, w 1 draws the same
+    p.w = p.w == 0 ? 1 : magclamp(p.w);
     precise float4 q;
     // full screen passes drawn half a pixel up-left for the console's integer pixel centers stop half a pixel short
     // of the far edges on D3D12's, which upscaled leaves the last host columns and rows undrawn
@@ -363,6 +379,12 @@ const char* kVsEpilogue = R"(
     q.z = p.z * surf.z;
     q.xyz *= p.w;
     q.w = p.w;
+    // w - z of one vector's dp4s as one dot keeps the near plane's offset; then the viewport's z scale and offset
+    precise float wz = q.w - q.z;
+    if (all(clip_zv == clip_wv)) {
+        float scale = c[58].z * surf.z;
+        wz = scale * dot(clip_wv, clip_wr - clip_zr) + q.w * (1 - scale - c[59].z * surf.z);
+    }
     o.pos = q;
     o.d0 = saturate(oD0);
     o.d1 = saturate(oD1);
@@ -377,11 +399,21 @@ const char* kVsEpilogue = R"(
 }
 )";
 
+// the near plane's dot reads a program's constants, which a Shader Model 3 fixed function shader does not declare, and
+// only reversed depth takes it
+std::string VsEpilogue() {
+    std::string s = kVsEpilogue;
+    if (!g_shader_model3) return s;
+    size_t from = s.find("    // w - z of one"), to = s.find("    o.pos = q;\n");
+    return s.erase(from, to - from);
+}
+
 const char* kVsPrologue = R"(
     int a0 = 0;
     // precise: EQUAL depth passes need bit exact positions
     precise float4 R0 = 0, R1 = 0, R2 = 0, R3 = 0, R4 = 0, R5 = 0, R6 = 0, R7 = 0, R8 = 0, R9 = 0, R10 = 0, R11 = 0;
-    precise float4 oPos = 0;
+    precise float4 oPos = float4(0, 0, 0, 1);
+    precise float4 clip_zv = 0, clip_zr = 0, clip_wv = 1, clip_wr = 0;  // the vector and row of each dp4
     float4 oD0 = float4(0, 0, 0, 1), oD1 = 0, oB0 = float4(0, 0, 0, 1), oB1 = 0, oFog = 0, oPts = 1;
     float4 oT0 = float4(0, 0, 0, 1), oT1 = float4(0, 0, 0, 1), oT2 = float4(0, 0, 0, 1), oT3 = float4(0, 0, 0, 1);
 )";
@@ -500,12 +532,13 @@ struct Ps {
     }
 };
 
-// a dot stage's operand: the source stage's rgb, raw or read back as signed bytes
+// a dot stage's operand: the source stage's rgb, raw or read back as signed bytes, or its two 16 bit halves
 std::string DotInput(uint32_t map, uint32_t src) {
     switch (map) {
         case 1: return F("sbyte(t%u.rgb, 128, 128, 127)", src);        // offset by 128
         case 2: return F("sbyte(t%u.rgb, -0.5, 255.5, 127.5)", src);  // two's complement, (2b + 1) / 255
         case 3: return F("sbyte(t%u.rgb, 0, 256, 127)", src);         // two's complement
+        case 4: return F("hilo(t%u)", src);                           // HILO_1
         default: return F("t%u.rgb", src);
     }
 }
@@ -520,6 +553,12 @@ std::string Sample(const TexInfo& t, int i, const std::string& coord) {
 // spreadtap's and shadow's texture arguments: Shader Model 3 has the sampler alone
 std::string TexArgs(int i) { return g_shader_model3 ? F("smp%d", i) : F("tex%d, smp%d", i, i); }
 
+// a kTexWide stage read as the average of its box; Shader Model 3's helper takes one tap and no edges
+std::string SpreadTap(const TexInfo& t, int i, const std::string& uv) {
+    std::string rect = g_shader_model3 ? "" : F(", taprect[%d]", i);
+    return "spreadtap(" + TexArgs(i) + ", " + uv + F(", spread[%d], ", i) + Hooks().ReadScale(t) + rect + ")";
+}
+
 // stage i's coordinates as the title wrote them, over 0..1. The console draws half a pixel right and down of the
 // host unless a program writes positions raw: a render target is read where the console's offset puts it
 std::string TexUv(const TexInfo& t, int i, const std::string& uv) {
@@ -527,6 +566,8 @@ std::string TexUv(const TexInfo& t, int i, const std::string& uv) {
     if (t.rect) n += F(" / texsize[%d].xy", i);
     n += F(" + texsize[%d].zw", i);
     if (!(t.flags & kTexTarget)) return n;
+    // a shadow map is not laid over the screen: its casters' half pixel is half a texel of its own
+    if (t.shadow) return n + F(" - 0.5 / texsize[%d].xy", i);
     std::string step = "ddx(" + n + ") + ddy(" + n + ")";
     return n + F(" + rtshift[%d] * (", i) + step + ")";
 }
@@ -545,7 +586,7 @@ std::string TexFetch(const PixelKey& k, int i) {
         return F("float dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord, DotInput(map, src).c_str());
     };
     auto tex2d = [&](const std::string& uv) {
-        if (t.flags & kTexWide) return F("spreadtap(%s, %s, spread[%d], %s)", TexArgs(i).c_str(), uv.c_str(), i, Hooks().ReadScale(t).c_str());
+        if (t.flags & kTexWide) return SpreadTap(t, i, uv);
         return Sample(t, i, uv);
     };
     auto cube = [&](const std::string& dir) {
@@ -607,16 +648,36 @@ std::string TexFetch(const PixelKey& k, int i) {
     }
 }
 
+// the stage samples its texture
+bool Fetches(const PixelKey& k, int i) {
+    uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
+    return m && m != 4 && m != 5 && m != 0xA && m != 0x11;
+}
+
+// signed channels were filtered with their top bit flipped, readers expect the bytes as stored
+std::string UnflipSigns(const TexInfo& t, int i) {
+    uint32_t sign = t.flags / kTexSign;
+    if (!sign) return {};
+    return F("t%d = unflip(t%d, float4(%u, %u, %u, %u));\n", i, i, sign >> 1 & 1, sign >> 2 & 1, sign >> 3 & 1, sign & 1);
+}
+
 const char* kPsSbyte = R"(
 // unorm to byte b, less lo under 128 or hi from 128, over d
 float3 sbyte(float3 u, float lo, float hi, float d) { float3 b = u * 255; return (b - (b >= 128 ? hi : lo)) / d; }
+float4 unflip(float4 u, float4 sign) { float4 b = u * 255; return (b + sign * (b >= 128 ? -128 : 128)) / 255; }
+// the texel's high word (alpha, red) and low word (green, blue) over 0..1, then 1
+float3 hilo(float4 t) { float4 b = round(t * 255); return float3(b.a * 256 + b.r, b.g * 256 + b.b, 65535) / 65535; }
 )";
-const char* kPsTail = R"(float4 spreadtap(Texture2D t, SamplerState s, float2 uv, float4 w, float m) {
+const char* kPsTail = R"(// the part of each stage's target a tap may read, QuadHlsl narrows it
+static float4 taprect[4] = {float4(-1e9, -1e9, 1e9, 1e9), float4(-1e9, -1e9, 1e9, 1e9), float4(-1e9, -1e9, 1e9, 1e9),
+                            float4(-1e9, -1e9, 1e9, 1e9)};
+float4 spreadtap(Texture2D t, SamplerState s, float2 uv, float4 w, float m, float4 rect) {
     float4 c = 0;
     int n = (int)w.z;
     for (int y = 0; y < n; y++)
         for (int x = 0; x < n; x++) {
-            float4 v = t.SampleLevel(s, uv + w.xy * (float2(x, y) - (n - 1) * 0.5), 0);
+            float2 at = uv + w.xy * (float2(x, y) - (n - 1) * 0.5);
+            float4 v = t.SampleLevel(s, clamp(at, rect.xy, rect.zw), 0);
             c += float4(saturate(v.rgb * m), v.a);
         }
     return c / (n * n);
@@ -786,6 +847,26 @@ void PassMissingTexture(uint32_t* f) {
     }
 }
 
+constexpr uint32_t kFmtDxt1 = 0x0C;
+constexpr uint32_t kBlendSrcAlpha = 0x302;
+constexpr size_t kProjection = 3;  // D3DTS_PROJECTION
+
+// text and menu pictures: fixed function, w the same all over the draw
+bool DrawnFlat(const State& s) {
+    if ((s.vs_handle & 1) && s.vs && !s.vs->program.empty()) return false;
+    const auto& p = s.transforms[kProjection];
+    return Pretransformed(s) || (p[3] == 0 && p[7] == 0 && p[11] == 0);
+}
+
+// DXT1's transparent texels are black. The console drew text a texel to a pixel, upscaled a linear filter blends that
+// black into the edge of every letter.
+bool CutsOutDxt1(const State& s, int stage) {
+    bool blended = s.simple[kMBlendEnable >> 2] != 0;
+    bool cut = blended ? s.simple[kMSrcBlend >> 2] == kBlendSrcAlpha : s.simple[kMAlphaTestEnable >> 2] != 0;
+    TextureDesc d;
+    return cut && DrawnFlat(s) && Describe(s.textures[size_t(stage)], d) && d.format == kFmtDxt1;
+}
+
 }  // namespace
 
 PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
@@ -798,19 +879,21 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
     k.flat = s.simple[kMShadeMode >> 2] == 0x1D00;  // D3DSHADE_FLAT
     k.two_sided = s.rs[kRsTwoSidedLighting] != 0;
     k.alphatest = s.simple[kMAlphaTestEnable >> 2] != 0;
-    if (s.ps) {
-        const uint32_t* d = s.ps->def;
+    k.variant = Hooks().PixelVariant(s);
+    auto reg = [&](uint32_t method) { return s.simple[method >> 2]; };
+    // SetPixelShader loads the definition into the combiner registers, a title may also write them without a shader
+    if (s.ps || reg(kMPsCombinerCount)) {
         k.programmable = 1;
-        // D3DPIXELSHADERDEF dwords: alpha inputs 0, final 8 and 9, alpha outputs 26, rgb inputs 34, compare mode 42, rgb outputs 45, count 53, dot mapping 55, input texture 56
-        k.count = d[53];
-        for (int i = 0; i < 8; i++) {
-            k.a_in[i] = d[i];
-            k.a_out[i] = d[26 + i];
-            k.rgb_in[i] = d[34 + i];
-            k.rgb_out[i] = d[45 + i];
+        k.count = reg(kMPsCombinerCount);
+        uint32_t stages = std::min<uint32_t>(k.count & 0xFF, 8);
+        for (uint32_t i = 0; i < stages; i++) {
+            k.a_in[i] = reg(kMPsAlphaInputs + i * 4);
+            k.a_out[i] = reg(kMPsAlphaOutputs + i * 4);
+            k.rgb_in[i] = reg(kMPsRgbInputs + i * 4);
+            k.rgb_out[i] = reg(kMPsRgbOutputs + i * 4);
         }
-        k.final_abcd = d[8];
-        k.final_efg = d[9];
+        k.final_abcd = reg(kMPsFinalAbcd);
+        k.final_efg = reg(kMPsFinalEfgh);
         // the stage modes follow the bound textures, as D3D's lazy shader stage setup does
         uint32_t modes = s.rs[kRsPsTextureModes];
         for (int i = 0; i < 4; i++) {
@@ -821,9 +904,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
             else if (m == 0xD || m == 0xE) m = t.kind == kTexCube ? 0xE : 0xD;
             k.tex_modes |= m << (i * 5);
         }
-        k.dot_mapping = d[55];
-        k.input_texture = d[56];
-        k.compare_mode = d[42];
+        k.dot_mapping = reg(kMPsDotMapping);
+        k.input_texture = reg(kMPsInputTexture);
+        k.compare_mode = reg(kMPsCompareMode);
         return k;
     }
     // the console's stages divide by q; a vertex program's q is its own
@@ -834,6 +917,7 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
                          t[kTssAlphaArg1],  t[kTssAlphaArg2], t[kTssAlphaArg0], t[kTssResultArg]};
         std::memcpy(k.ff[i], v, sizeof(v));
         if (!tex[i].kind) PassMissingTexture(k.ff[i]);
+        else if (CutsOutDxt1(s, i)) k.cutout |= 1u << i;
         if (program || (t[kTssTextureTransformFlags] & 0x100)) k.proj |= 1u << i;  // D3DTTFF_PROJECTED
         if (t[kTssColorOp] <= 1) break;
     }
@@ -1058,18 +1142,124 @@ StageSum PixelStageSum(const PixelKey& k, const float pc[18][4], bool specular) 
 
 constexpr uint32_t kMuxConstant = 3;
 
+// the constant an instruction reads without a0, through any of its operands: at most one
+bool ReadsConstant(const Tok& k, uint32_t index) {
+    bool constant = k.f(2, 26, 2) == kMuxConstant || k.f(2, 11, 2) == kMuxConstant || k.f(3, 28, 2) == kMuxConstant;
+    bool relative = k.f(3, 1, 1);
+    return constant && !relative && k.f(1, 13, 8) == index;
+}
+
 bool ReadsConstant(const std::vector<uint32_t>& prog, uint32_t reg) {
     for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
-        Tok k{&prog[n]};
-        // an instruction reads at most one constant, through any of its operands
-        bool constant = k.f(2, 26, 2) == kMuxConstant || k.f(2, 11, 2) == kMuxConstant || k.f(3, 28, 2) == kMuxConstant;
-        bool relative = k.f(3, 1, 1);
-        if (constant && !relative && k.f(1, 13, 8) == reg) return true;
+        if (ReadsConstant(Tok{&prog[n]}, reg)) return true;
     }
     return false;
 }
 
 bool ReadsViewportOffset(const std::vector<uint32_t>& prog) { return ReadsConstant(prog, kViewportOffsetConstant); }
+
+constexpr uint32_t kMuxTemporary = 1;
+constexpr uint32_t kMuxInput = 2;
+constexpr uint32_t kOpMov = 1;  // MAC and ILU
+constexpr uint32_t kMacAdd = 3;
+constexpr uint32_t kMacDph = 6;
+constexpr uint32_t kMacDp4 = 7;  // also upstream's mac opcode list below
+constexpr uint32_t kMacArl = 13;
+
+// the dp4 or dph each lane's value comes from, as its offset in the program
+using LaneDots = std::array<int, 4>;
+constexpr LaneDots kNoDots = {-1, -1, -1, -1};
+constexpr uint32_t kPosRegister = 12;
+using TempDots = std::array<LaneDots, kPosRegister + 1>;
+
+LaneDots ReadDots(const TempDots& temps, const Operand& o) {
+    if (o.mux != kMuxTemporary || o.neg || o.reg > kPosRegister) return kNoDots;
+    const LaneDots& r = temps[o.reg];
+    return {r[o.sw[0]], r[o.sw[1]], r[o.sw[2]], r[o.sw[3]]};
+}
+
+// a mov passes them on and so does the viewport's scale and offset
+LaneDots MacDots(const TempDots& temps, const Tok& k, int at) {
+    uint32_t mac = k.f(1, 21, 4);
+    if (mac == kMacDph || mac == kMacDp4) return {at, at, at, at};
+    LaneDots a = ReadDots(temps, ReadOperand(k, 0));
+    if (mac == kOpMov) return a;
+    if (!ReadsConstant(k, kViewportScaleConstant) && !ReadsConstant(k, kViewportOffsetConstant)) return kNoDots;
+    LaneDots b = ReadDots(temps, ReadOperand(k, mac == kMacAdd ? 2 : 1));
+    for (size_t i = 0; i < 4; i++) a[i] = std::max(a[i], b[i]);
+    return a;
+}
+
+LaneDots IluDots(const TempDots& temps, const Tok& k) {
+    return k.f(1, 25, 3) == kOpMov ? ReadDots(temps, ReadOperand(k, 2)) : kNoDots;
+}
+
+void WriteDots(TempDots& temps, uint32_t reg, uint32_t mask, const LaneDots& from) {
+    if (reg > kPosRegister) return;
+    for (size_t i = 0; i < 4; i++)
+        if (mask & (8u >> i)) temps[reg][i] = from[i];  // kMask bits
+}
+
+struct ClipDots {
+    int z = -1;
+    int w = -1;
+};
+
+// clip z and w each from one dp4 or dph, through temporaries too: their w - z can be one dot, the same in every pass
+ClipDots FindClipDots(const std::vector<uint32_t>& prog) {
+    TempDots temps;
+    temps.fill(kNoDots);
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3), r = k.f(3, 20, 4);
+        LaneDots mac_dots = MacDots(temps, k, int(n)), ilu_dots = IluDots(temps, k);
+        bool mac_writes = mac && mac != kMacArl;
+        if (mac_writes && !(ilu && r == 1)) WriteDots(temps, r, k.f(3, 24, 4), mac_dots);
+        if (ilu) WriteDots(temps, mac ? 1 : r, k.f(3, 16, 4), ilu_dots);
+        bool to_position = k.f(3, 11, 1) && (k.f(3, 3, 8) & 0xF) == 0;
+        bool use_ilu = k.f(3, 2, 1) == 1;
+        if (to_position && (use_ilu ? ilu != 0 : mac_writes))
+            WriteDots(temps, kPosRegister, k.f(3, 12, 4), use_ilu ? ilu_dots : mac_dots);
+        if (k.f(3, 0, 1)) break;  // last instruction
+    }
+    ClipDots clip{temps[kPosRegister][2], temps[kPosRegister][3]};
+    return clip.z < 0 || clip.w < 0 || clip.z == clip.w ? ClipDots{} : clip;
+}
+
+constexpr uint32_t kOutTexcoord0 = 9, kOutTexcoord3 = 12;  // kOut
+
+// the instruction writes a texture coordinate that is not a plain copy of an input register
+bool MovesTexcoord(const Tok& k) {
+    uint32_t out = k.f(3, 3, 8) & 0xF;
+    bool to_output = k.f(3, 12, 4) && k.f(3, 11, 1);
+    if (!to_output || out < kOutTexcoord0 || out > kOutTexcoord3) return false;
+    // an output takes the ILU's result (operand C) or the MAC's (a mov reads operand A)
+    bool use_ilu = k.f(3, 2, 1) == 1;
+    uint32_t op = use_ilu ? k.f(1, 25, 3) : k.f(1, 21, 4);
+    uint32_t mux = use_ilu ? k.f(3, 28, 2) : k.f(2, 26, 2);
+    bool negated = use_ilu ? k.f(2, 10, 1) : k.f(1, 8, 1);
+    bool writes = op && (use_ilu || op != kMacArl);
+    return writes && (op != kOpMov || mux != kMuxInput || negated);
+}
+
+bool ProgramMovesTexcoords(const State& s) {
+    if (!(s.vs_handle & 1) || !s.vs) return false;
+    const std::vector<uint32_t>& prog = s.vs->program;
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        if (MovesTexcoord(k)) return true;
+        if (k.f(3, 0, 1)) break;  // last instruction
+    }
+    return false;
+}
+
+// at the dp4 or dph of clip z or w, the epilogue's copy of its vector and row
+std::string ClipSnapshot(const Tok& k, const ClipDots& clip, int at, const std::string& a, const std::string& b) {
+    std::string v = k.f(1, 21, 4) == kMacDph ? "float4(" + a + ".xyz, 1)" : a;
+    if (at == clip.z) return "        clip_zv = " + v + ";\n        clip_zr = " + b + ";\n";
+    if (at == clip.w) return "        clip_wv = " + v + ";\n        clip_wr = " + b + ";\n";
+    return "";
+}
 
 // D3DDECLUSAGE
 constexpr uint8_t kUsagePosition = 0, kUsageBlendWeight = 1, kUsageNormal = 3, kUsagePSize = 4, kUsageTexCoord = 5,
@@ -1087,8 +1277,7 @@ InputUsage HabitUsage(int reg) {
 
 namespace {
 
-constexpr uint32_t kMuxTemp = 1, kMuxInput = 2;
-constexpr uint32_t kMacDp3 = 5, kMacArl = 13;
+constexpr uint32_t kMacDp3 = 5;
 constexpr int kOutPos = 0, kOutD0 = 3, kOutT0 = 9;
 
 // the inputs an operand reads, directly or through the temporaries
@@ -1096,7 +1285,7 @@ uint16_t Feeds(const Tok& k, int which, const uint16_t temp[13]) {
     uint32_t reg = which == 0 ? k.f(2, 28, 4) : which == 1 ? k.f(2, 13, 4) : (k.f(2, 0, 2) << 2 | k.f(3, 30, 2));
     uint32_t mux = which == 0 ? k.f(2, 26, 2) : which == 1 ? k.f(2, 11, 2) : k.f(3, 28, 2);
     if (mux == kMuxInput) return uint16_t(1u << k.f(1, 9, 4));
-    if (mux == kMuxTemp && reg <= 12) return temp[reg];
+    if (mux == kMuxTemporary && reg <= 12) return temp[reg];
     return 0;
 }
 
@@ -1133,45 +1322,30 @@ int RotatedInput(const std::vector<uint32_t>& prog, uint32_t* temp = nullptr, si
 
 namespace {
 
-constexpr uint32_t kMacMov = 1, kMacMul = 2, kMacMad = 4, kMacDp4 = 7, kIluRcc = 3, kMuxConst = 3;
+constexpr uint32_t kMacMov = 1, kMacMul = 2, kMacMad = 4, kIluRcc = 3;
 constexpr uint32_t kTempPos = 12;  // R12 is oPos
 constexpr int kOutT3 = 12;
 
-struct Operand {
-    uint32_t neg, sw[4], reg, mux;
-    bool relative;
+// an operand with reg as its own register file numbers it
+struct FileOperand : Operand {
+    bool relative = false;  // a constant read through a0
 };
-
-// operand A 0, B 1, C 2, as Src reads them
-Operand ReadOperand(const Tok& k, int which) {
-    Operand o{};
-    if (which == 0) {
-        o.neg = k.f(1, 8, 1);
-        o.sw[0] = k.f(1, 6, 2), o.sw[1] = k.f(1, 4, 2), o.sw[2] = k.f(1, 2, 2), o.sw[3] = k.f(1, 0, 2);
-        o.reg = k.f(2, 28, 4), o.mux = k.f(2, 26, 2);
-    } else if (which == 1) {
-        o.neg = k.f(2, 25, 1);
-        o.sw[0] = k.f(2, 23, 2), o.sw[1] = k.f(2, 21, 2), o.sw[2] = k.f(2, 19, 2), o.sw[3] = k.f(2, 17, 2);
-        o.reg = k.f(2, 13, 4), o.mux = k.f(2, 11, 2);
-    } else {
-        o.neg = k.f(2, 10, 1);
-        o.sw[0] = k.f(2, 8, 2), o.sw[1] = k.f(2, 6, 2), o.sw[2] = k.f(2, 4, 2), o.sw[3] = k.f(2, 2, 2);
-        o.reg = k.f(2, 0, 2) << 2 | k.f(3, 30, 2), o.mux = k.f(3, 28, 2);
-    }
+FileOperand ReadFileOperand(const Tok& k, int which) {
+    FileOperand o{ReadOperand(k, which)};
     if (o.mux == kMuxInput) o.reg = k.f(1, 9, 4);
-    if (o.mux == kMuxConst) o.reg = k.f(1, 13, 8), o.relative = k.f(3, 1, 1) != 0;
+    if (o.mux == kMuxConstant) o.reg = k.f(1, 13, 8), o.relative = k.f(3, 1, 1) != 0;
     return o;
 }
 
 bool Swizzled(const Operand& o, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
     return o.sw[0] == x && o.sw[1] == y && o.sw[2] == z && o.sw[3] == w;
 }
-bool Is(const Operand& o, uint32_t mux) { return o.mux == mux && !o.neg && !o.relative; }
-bool Whole(const Operand& o, uint32_t mux) { return Is(o, mux) && Swizzled(o, 0, 1, 2, 3); }
+bool Is(const FileOperand& o, uint32_t mux) { return o.mux == mux && !o.neg && !o.relative; }
+bool Whole(const FileOperand& o, uint32_t mux) { return Is(o, mux) && Swizzled(o, 0, 1, 2, 3); }
 
 // one row of a matrix: a dp4 into lane k of its target with c[first + k]; rows in any order, from one run of four
-bool MatrixRow(const Operand& b, uint32_t mask, int& first, uint32_t& rows) {
-    if (!Whole(b, kMuxConst)) return false;
+bool MatrixRow(const FileOperand& b, uint32_t mask, int& first, uint32_t& rows) {
+    if (!Whole(b, kMuxConstant)) return false;
     int k = 0;
     while (k < 4 && mask != (8u >> k)) k++;
     if (k == 4 || (rows & (1u << k))) return false;
@@ -1195,7 +1369,7 @@ bool PlainTransform(const std::vector<uint32_t>& prog, PlainProgram& out) {
         bool to_out = omask != 0 && k.f(3, 11, 1) != 0;
         if (omask && !to_out) return false;  // a write to a constant
         if (to_out && k.f(3, 2, 1) != 0) return false;  // an output from the ILU
-        Operand a = ReadOperand(k, 0), b = ReadOperand(k, 1), c = ReadOperand(k, 2);
+        FileOperand a = ReadFileOperand(k, 0), b = ReadFileOperand(k, 1), c = ReadFileOperand(k, 2);
         // what the MAC writes: an output, or oPos under its other name, R12
         int target = -1;
         uint32_t mask = 0;
@@ -1203,7 +1377,7 @@ bool PlainTransform(const std::vector<uint32_t>& prog, PlainProgram& out) {
         else if (mac && r == kTempPos && m && !to_out) target = kOutPos, mask = m;
         // the one ILU operation there may be: the first screen line's reciprocal, rcc r1.x, r12.w
         if (ilu) {
-            if (ilu != kIluRcc || recip || mac != kMacMul || k.f(3, 16, 4) != 8 || !Is(c, kMuxTemp) || c.reg != kTempPos ||
+            if (ilu != kIluRcc || recip || mac != kMacMul || k.f(3, 16, 4) != 8 || !Is(c, kMuxTemporary) || c.reg != kTempPos ||
                 c.sw[0] != 3)
                 return false;
             recip = true;
@@ -1212,7 +1386,7 @@ bool PlainTransform(const std::vector<uint32_t>& prog, PlainProgram& out) {
             case 0: break;
             case kMacDp4:
                 if (target == kOutPos) {  // the projection, of the model-view's result or of the position
-                    if (Whole(a, kMuxTemp)) {
+                    if (Whole(a, kMuxTemporary)) {
                         if (int(a.reg) != mv_temp || mv_rows != 0xF) return false;
                     } else if (Whole(a, kMuxInput)) {
                         if (mv_temp >= 0 || (t.position >= 0 && t.position != int(a.reg))) return false;
@@ -1249,12 +1423,12 @@ bool PlainTransform(const std::vector<uint32_t>& prog, PlainProgram& out) {
             case kMacMul:
                 if (target >= kOutT0 && target <= kOutT3) {
                     int s = target - kOutT0;
-                    if (mask != 0xF || t.tex[s] >= 0 || !Whole(a, kMuxInput) || !Whole(b, kMuxConst)) return false;
+                    if (mask != 0xF || t.tex[s] >= 0 || !Whole(a, kMuxInput) || !Whole(b, kMuxConstant)) return false;
                     t.tex[s] = int(a.reg);
                     t.tex_scale[s] = int(b.reg);
                 } else if (target == kOutPos) {  // the first screen line, once the projection is done
-                    if (mask != 0xE || proj_rows != 0xF || t.screen_scale >= 0 || !recip || !Whole(a, kMuxTemp) ||
-                        a.reg != kTempPos || !Whole(b, kMuxConst))
+                    if (mask != 0xE || proj_rows != 0xF || t.screen_scale >= 0 || !recip || !Whole(a, kMuxTemporary) ||
+                        a.reg != kTempPos || !Whole(b, kMuxConstant))
                         return false;
                     t.screen_scale = int(b.reg);
                 } else {
@@ -1262,8 +1436,8 @@ bool PlainTransform(const std::vector<uint32_t>& prog, PlainProgram& out) {
                 }
                 break;
             case kMacMad:  // the second screen line
-                if (target != kOutPos || mask != 0xE || t.screen_scale < 0 || t.screen_offset >= 0 || !Whole(a, kMuxTemp) ||
-                    a.reg != kTempPos || !Is(b, kMuxTemp) || b.reg != 1 || !Swizzled(b, 0, 0, 0, 0) || !Whole(c, kMuxConst))
+                if (target != kOutPos || mask != 0xE || t.screen_scale < 0 || t.screen_offset >= 0 || !Whole(a, kMuxTemporary) ||
+                    a.reg != kTempPos || !Is(b, kMuxTemporary) || b.reg != 1 || !Swizzled(b, 0, 0, 0, 0) || !Whole(c, kMuxConstant))
                     return false;
                 t.screen_offset = int(c.reg);
                 break;
@@ -1342,6 +1516,8 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
     s += VsInputs(regs, decode, usages);
     s += kVsPrologue;
     if (normal) s += "#ifdef RHI_MOD_NORMAL\n    float3 xnormal = 0;\n#endif\n";
+    // the epilogue's near plane dot is for reversed depth, which the Shader Model 3 renderer does not store
+    ClipDots clip = g_shader_model3 ? ClipDots{} : FindClipDots(prog);
     for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
         Tok k{&prog[n]};
         uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
@@ -1349,6 +1525,7 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
             std::string a = Src(k, 0, regs), b = Src(k, 1, regs), c = Src(k, 2, regs);
             s += "    {\n";
             if (mac) s += "        precise float4 mr = " + MacExpr(mac, a, b, c) + ";\n";
+            s += ClipSnapshot(k, clip, int(n), a, b);
             if (ilu) s += "        precise float4 ir = " + IluExpr(ilu, c) + ";\n";
             uint32_t r = k.f(3, 20, 4), omask = k.f(3, 12, 4);
             if (mac == 13) {
@@ -1376,7 +1553,7 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         if (normal && n == nlast) s += F("#ifdef RHI_MOD_NORMAL\n    xnormal = R%u.xyz;\n#endif\n", ntemp);
         if (k.f(3, 0, 1)) break;  // last instruction
     }
-    s += kVsEpilogue;
+    s += VsEpilogue();
     if (normal) {
         size_t at = s.rfind("    return o;\n");
         s.insert(at, "#ifdef RHI_MOD_NORMAL\n    o.normal = xnormal;\n    RHI_MOD_NORMAL(o.normal);\n#endif\n");
@@ -1384,8 +1561,14 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
     return FinishPosition(std::move(s));
 }
 
+bool ScreenPositions(const State& s) {
+    constexpr uint32_t kZUseW = 2;  // D3DZB_USEW
+    return s.reads_viewport_matrix && s.rs[kRsZEnable] == kZUseW;
+}
+
 FixedKey MakeFixedKey(const State& s) {
     FixedKey f;
+    f.screen = ScreenPositions(s);
     if (s.rs[kRsLighting]) {
         f.light = 1 | (s.rs[kRsSpecularEnable] ? 2 : 0) | (s.rs[kRsLocalViewer] ? 4 : 0) | (s.rs[kRsNormalizeNormals] ? 8 : 0);
         if (s.rs[kRsColorVertex])
@@ -1426,7 +1609,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    oPos = float4(rhw.xy, rhw.z / surf.z, w);\n";
     } else {
         s += "    float4 ip = float4(" + v(0, "float4(0,0,0,1)") + ".xyz, 1);\n";
-        s += "    float4 cp = mul(ip, wvp);\n";
+        s += "    precise float4 cp = mul(ip, wvp);\n";
         s += "    float3 vp = mul(ip, wv).xyz;\n";
         s += "    float3 vn = mul(float4(" + v(2, "float4(0,0,0,0)") + ".xyz, 0), wvn).xyz;\n";
         if (f.light & 8) s += "    vn = dot(vn, vn) > 0 ? normalize(vn) : vn;\n";
@@ -1469,8 +1652,8 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    oD0 = float4(me.rgb + ma.rgb * (amb.rgb + la) + md.rgb * ld, md.a);\n";
         s += (f.light & 2) ? "    oD1 = float4(ms.rgb * ls, ms.a);\n" : "    oD1 = float4(0,0,0,0);\n";
     } else {
-        s += "    oD0 = " + v(3, "float4(1,1,1,1)") + ";\n";
-        s += "    oD1 = " + v(4, "float4(0,0,0,0)") + ";\n";
+        s += "    oD0 = " + v(3, Attribute(3).c_str()) + ";\n";
+        s += "    oD1 = " + v(4, Attribute(4).c_str()) + ";\n";
     }
     s += "    oB0 = oD0;\n    oB1 = oD1;\n";
     for (int t = 0; t < 4; t++) {
@@ -1494,7 +1677,18 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    }\n";
     }
     s += "    oFog = " + v(5, "float4(0,0,0,0)") + ";\n";
-    if (pretransformed) return FinishPosition(s + kVsEpilogue);
+    if (pretransformed) return FinishPosition(s + VsEpilogue());
+    if (f.screen) {
+        // dots as a program's dp4s: a matrix multiply may round apart on Vulkan
+        s += R"(
+    cp = float4(dot(ip, wvp._m00_m10_m20_m30), dot(ip, wvp._m01_m11_m21_m31), dot(ip, wvp._m02_m12_m22_m32),
+                dot(ip, wvp._m03_m13_m23_m33));
+    oPos.w = cp.w;
+    oPos.xyz = (mac_mul(cp.xyzz, ilu_rcc(cp.w)) + float4(0.53125, 0.53125, 0, 0)).xyz;
+    oFog = abs(cp.z) * surf.z;
+)";
+        return FinishPosition(UnoffsetHlsl(s + VsEpilogue()));
+    }
     s += R"(
     VOut o;
     // like the pretransformed ones, target sized passes end half a console pixel short of the far edges
@@ -1549,11 +1743,10 @@ std::string PixelHlsl(const PixelKey& k) {
         for (int i = 0; i < 4; i++) {
             body += TexFetch(k, i);
             body += Hooks().Fetched(k.tex[i], i);
+            if (Fetches(k, i)) body += UnflipSigns(k.tex[i], i);
         }
         for (int i = 0; i < 4; i++) {
-            uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
-            bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
-            if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
+            if (Fetches(k, i) && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
         uint32_t mode0 = k.tex_modes & 0x1F;
         body += F("float4 r0 = float4(0, 0, 0, %s), r1 = 0;\n", mode0 ? "t0.a" : "1");
@@ -1582,7 +1775,8 @@ std::string PixelHlsl(const PixelKey& k) {
             body += "outc.rgb = " + D + " + lerp(" + C + ", " + B + ", " + A + ");\n";
             body += "outc.a = " + G + ";\n";
         } else {
-            body += "float4 outc = float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);\n";
+            // the final combiner reads r0 unsigned, a negative alpha reaches the alpha test as 0
+            body += "float4 outc = float4(lerp(fogin.rgb, saturate(r0.rgb), fogin.a), saturate(r0.a));\n";
         }
     } else {
         body += "float4 cur = v0, tmp = 0;\n";
@@ -1596,12 +1790,14 @@ std::string PixelHlsl(const PixelKey& k) {
                 body += F("float4 t%d = shadow(%s, ", i, TexArgs(i).c_str()) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
                         F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow, i);
             else if (t.kind == kTex2D && (t.flags & kTexWide))
-                body += F("float4 t%d = spreadtap(%s, %s, spread[%d], %s);\n", i, TexArgs(i).c_str(), uv.c_str(), i, Hooks().ReadScale(t).c_str());
+                body += F("float4 t%d = %s;\n", i, SpreadTap(t, i, uv).c_str());
             else if (t.kind == kTex2D) body += F("float4 t%d = %s;\n", i, Sample(t, i, uv).c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
             else if (t.kind) body += F("float4 t%d = %s;\n", i, Sample(t, i, F("tc%d.xyz", i)).c_str());
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);
             body += Hooks().Fetched(t, i);
+            body += UnflipSigns(t, i);
+            if ((k.cutout >> i) & 1) body += F("if (t%d.a > 0) t%d.rgb /= t%d.a;\n", i, i, i);
             if ((k.alphakill >> i) & 1) body += F("if (t%d.a == 0) discard;\n", i);
             const char* dst = f[8] == 5 ? "tmp" : "cur";
             std::string rgb = FfOp(f[0], FfArg(f[1], i, false), FfArg(f[2], i, false), FfArg(f[3], i, false), i, false);
@@ -1614,35 +1810,114 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.alphatest) body += "alphatest(outc.a);\n";
     body += Hooks().Output() + "return outc;\n}\n";
     s += body;
-    return k.quad ? QuadHlsl(std::move(s)) : s;
+    if (k.variant) s = Hooks().Pixel(std::move(s), k.variant);
+    return k.quad ? QuadHlsl(std::move(s), &k) : s;
 }
 
-// the vertex shader hands on the pixel position as drawn and as pulled (e), the pixel shader takes the stretch back out
 std::string QuadHlsl(std::string s) {
+    return QuadHlsl(std::move(s), nullptr);
+}
+
+// The vertex shader hands on the pixel position as drawn and as pulled (e) and its position input (a). The pixel shader
+// takes the stretch back out. The console drew the quad's pixel centres only, so a host pixel past the first or last of
+// them reads what that centre read: further out a linear filter takes in texels the console never sampled.
+std::string QuadHlsl(std::string s, const PixelKey* k) {
     auto sub = [&](const char* at, const char* before, const char* after) {
         size_t p = s.find(at);
         if (p != std::string::npos) s.replace(p, std::strlen(at), std::string(before) + at + after);
     };
-    sub("    float fogamt : TEXCOORD4;\n", "", "    noperspective float4 e : TEXCOORD5;\n");
-    sub("    if (surf.w == 0 && abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;\n", "    o.e.xy = p.xy;\n", "");
+    bool position = s.find("    float4 v0") != std::string::npos;  // the vertex shader has input register 0
+    const char* drawn = position ? "    o.e.xy = p.xy;\n    o.a = i.v0.xy;\n" : "    o.e.xy = p.xy;\n    o.a = 0;\n";
+    sub("    float fogamt : TEXCOORD4;\n", "",
+        "    noperspective float4 e : TEXCOORD5;\n    noperspective float2 a : TEXCOORD6;\n");
+    sub("    if (surf.w == 0 && abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;\n", drawn, "");
     sub("    if (surf.w == 0 && abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;\n", "", "    o.e.zw = p.xy;\n");
-    sub("    o.pos = cp;\n", "    o.e = float4(sp, (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy);\n", "");
-    sub("float4 main(VOut i, bool front", R"(float4 unstretch(float4 t, float4 e) {
-    float2 d = e.zw - e.xy, g = float2(ddx(e.x), ddy(e.y));
+    sub("    o.pos = cp;\n",
+        "    o.e = float4(sp, (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy);\n    o.a = ip.xy;\n", "");
+    sub("float4 main(VOut i, bool front", R"(// p less its drawn place, p held between the centres inside the edges
+// texel: the one read at drawn, rate: texels a pixel
+float held(float drawn, float p, float edge0, float edge1, bool on, float texel, float rate, float size) {
+    float lo = min(edge0, edge1), hi = max(edge0, edge1);
+    float first = ceil(lo - 1.0 / 32), last = ceil(hi - 1.0 / 32) - 1;
+    if (!on || first > last) return p - drawn;
+    float from = texel + (lo - drawn) * rate;
+    float to = texel + (hi - drawn) * rate;
+    float texels = abs(rate);
+    // texel for pixel, half of a piece's first texel blends with its neighbour in the texture: start at its centre
+    if (abs(texels - 1) < 1.0 / 64) {
+        float t = from * sign(rate);
+        first = max(first, lo + ceil(t - 17.0 / 32) + 0.5 - t);
+        // a piece one texel longer than its texture wraps to the far side there
+        float over = to - size;
+        if (rate > 0 && over > 1.0 / 32 && over < 33.0 / 32) last = min(last, hi - over - 0.5);
+    } else if (texels > 1 && texels < 3 && abs(from - round(from)) < 1.0 / 32 && abs(to - round(to)) < 1.0 / 32) {
+        // a letter narrowed for a wide screen: the next one in the texture starts half a texel past its last centre
+        first = lo + 0.5 / texels;
+        last = hi - 0.5 / texels;
+    }
+    return max(min(p, last), first) - drawn;
+}
+// quadb's edges in pixels as drawn, from how the position input changes across them; an axis the input turns on is left
+struct Edges {
+    float2 from, to;
+    bool facing, x, y;
+};
+Edges quadedges(float4 e, float2 a, float w) {
+    float2 g = float2(ddx(e.x), ddy(e.y)), along = float2(ddx(a.x), ddy(a.y)), across = float2(ddy(a.x), ddx(a.y));
+    Edges q;
+    q.from = e.xy + (quadb.xy - a) * g / along;
+    q.to = e.xy + (quadb.zw - a) * g / along;
+    // w changes across a surface seen at an angle, such as a sky face: with a corner behind the camera e is meaningless
+    q.facing = fwidth(w) <= 1e-5 * w;
+    q.x = q.facing && quadb.z > quadb.x && abs(across.x) < 0.01 * abs(along.x);
+    q.y = q.facing && quadb.w > quadb.y && abs(across.y) < 0.01 * abs(along.y);
+    return q;
+}
+float2 quadshift(float4 e, float2 a, float w, float2 uv, float2 size) {
+    Edges q = quadedges(e, a, w);
+    float2 rate = float2(ddx(uv.x), ddy(uv.y)) / float2(ddx(e.x), ddy(e.y));
+    return q.facing ? float2(held(e.x, e.z, q.from.x, q.to.x, q.x, uv.x, rate.x, size.x),
+                             held(e.y, e.w, q.from.y, q.to.y, q.y, uv.y, rate.y, size.y)) : 0;
+}
+// uv at the quad's edges, half a texel inside: past them a wide tap reads what the console never sampled
+float4 quadrect(float4 e, float2 a, float w, float2 uv, float2 half_texel, float shift) {
+    Edges q = quadedges(e, a, w);
+    uv += shift * (ddx(uv) + ddy(uv));
+    float2 rate = float2(ddx(uv.x), ddy(uv.y)) / float2(ddx(e.x), ddy(e.y));
+    float2 u0 = uv + (q.from - e.xy) * rate, u1 = uv + (q.to - e.xy) * rate;
+    float2 lo = min(u0, u1) + half_texel, hi = max(u0, u1) - half_texel;
+    bool x = q.x && lo.x < hi.x, y = q.y && lo.y < hi.y;
+    return float4(x ? lo.x : -1e9, y ? lo.y : -1e9, x ? hi.x : 1e9, y ? hi.y : 1e9);
+}
+float4 unstretch(float4 t, float4 e, float2 d) {
+    float2 g = float2(ddx(e.x), ddy(e.y));
     return t + (d.x ? d.x / g.x * ddx(t) : 0) + (d.y ? d.y / g.y * ddy(t) : 0);
 }
 )", "");
-    for (int i = 0; i < 4; i++) sub(F("i.tc%d", i).c_str(), "unstretch(", ", i.e)");
+    for (int i = 0; k && i < 4; i++) {
+        const TexInfo& t = k->tex[i];
+        bool picture = t.kind == kTex2D && !t.shadow && !(t.flags & kTexTarget);
+        std::string uv = !picture ? "0" : F(t.rect ? "i.tc%d.xy" : "i.tc%d.xy * texsize[%d].xy", i, i);
+        std::string after = F(", i.e, quadshift(i.e, i.a, i.pos.w, %s, texsize[%d].xy))", uv.c_str(), i);
+        sub(F("i.tc%d", i).c_str(), "unstretch(", after.c_str());
+        if (!(t.flags & kTexWide)) continue;
+        std::string rect = F("    taprect[%d] = quadrect(i.e, i.a, i.pos.w, i.tc%d.xy%s, 0.5 / texsize[%d].xy, rtshift[%d]);\n",
+                             i, i, t.rect ? F(" / texsize[%d].xy", i).c_str() : "", i, i);
+        sub("    float4 v0 = ", rect.c_str(), "");
+    }
     return s;
 }
 
 namespace {
 
 // A w buffer's reversed depth comes from the clip w alone, zparams.x * (zparams.y / w - 1), exact where z / w had
-// already rounded away; a z buffer's is 1 - z. zparams.z is the polygon offset in the units of each
-const char* kReversedClipHlsl = R"(float ReversedClip(float z, float w) {
-    if (zparams.x != 0) return zparams.x * (zparams.y - (w + zparams.z));
-    return w - z - zparams.z * w;
+// already rounded away; a z buffer's is 1 - z, given as w - z. zparams.z is the polygon offset in the units of each,
+// zparams.w the share of its own depth a pixel moves toward the camera. Precise, as EQUAL passes come from other
+// programs than their base
+const char* kReversedClipHlsl = R"(float ReversedClip(float wz, float w) {
+    precise float z = zparams.x != 0 ? zparams.x * (zparams.y - (w + zparams.z)) : wz - zparams.z * w;
+    precise float nudged = z * (1 + zparams.w);
+    return nudged;
 }
 )";
 
@@ -1658,8 +1933,17 @@ bool InsertAfter(std::string& s, const char* at, const char* text) {
 std::string ReversedDepthHlsl(std::string s) {
     size_t entry = s.find("VOut main(");
     if (entry != std::string::npos) s.insert(entry, kReversedClipHlsl);
-    InsertAfter(s, "    o.pos = q;\n", "    o.pos.z = ReversedClip(q.z, q.w);\n");
-    InsertAfter(s, "    o.pos = cp;\n", "    o.pos.z = ReversedClip(cp.z, cp.w);\n");
+    InsertAfter(s, "    o.pos = q;\n", "    o.pos.z = ReversedClip(wz, q.w);\n");
+    // w and z rounded apart lose the near plane's offset to cancellation once the far plane is distant, so fixed
+    // function takes w - z from one column; the matrix's own rounding then moves every surface alike
+    InsertAfter(s, "    o.pos = cp;\n",
+                "    precise float wz = dot(ip, wvp._m03_m13_m23_m33 - wvp._m02_m12_m22_m32);\n"
+                "    o.pos.z = ReversedClip(wz, cp.w);\n");
+    return s;
+}
+
+std::string UnoffsetHlsl(std::string s) {
+    InsertAfter(s, "    precise float4 p = oPos;\n", "    p.xy -= 0.53125;\n");
     return s;
 }
 
@@ -1670,9 +1954,9 @@ std::string PointHlsl(bool counted) {
 [maxvertexcount(4)]
 void main(point VOut v[1], inout TriangleStream<VOut> strip) {
     float2 half_pixel = v[0].pos.w / surf.xy;  // in clip units, the target spans 2 across surf.xy pixels
-    // host pixels per console pixel, across (zparams.w) and down (surf.w): a target at the picture's shape has more
+    // host pixels per console pixel, across (place.w) and down (surf.w): a target at the picture's shape has more
     // across; a target is read half a host pixel back, so left and top reach that far
-    float2 scale = float2(zparams.w, surf.w);
+    float2 scale = float2(place.w, surf.w);
 #ifdef COUNTED_POINT
     half_pixel /= scale;
     float2 back = 0;

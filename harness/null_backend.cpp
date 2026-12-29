@@ -35,7 +35,7 @@ public:
         if (drawing_) reference::Draw(s, prim, start, count, indices);
         if (list_) List(s, prim, start, count);
     }
-    void Copy(const Surface& src, const Surface& dst, uint32_t n, uint32_t rects, uint32_t points) override {
+    void Copy(const Surface& src, const Surface& dst, uint32_t n, uint32_t rects, uint32_t points, float, float) override {
         if (drawing_) reference::Copy(src, dst, n, rects, points);
         else CopySurfaceMemory(src, dst, n, rects, points);
     }
@@ -133,6 +133,10 @@ private:
 }  // namespace
 
 std::unique_ptr<Backend> CreateBackend() { return std::make_unique<NullBackend>(); }
-std::unique_ptr<Backend> CreateD3D9Backend() { return std::make_unique<NullBackend>(); }
+std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
+app::Renderer Renderer(app::Renderer setting) { return setting; }
+// the title's thread draws: d3d8.cpp is built with XBE_RENDER_THREAD=0, but names these
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) { return inner; }
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer) { return inner; }
 
 }  // namespace gpu

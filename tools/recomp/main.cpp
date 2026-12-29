@@ -5,12 +5,18 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
+#include <set>
 
 #include "analysis.h"
 #include "codegen.h"
 
 namespace fs = std::filesystem;
+
+namespace kernel {
+const char* OrdinalName(uint32_t ordinal);  // runtime/kernel/ordinals.cpp
+}
 
 static uint32_t ParseAddr(std::string_view s) { return uint32_t(std::stoul(std::string(s), nullptr, 0)); }
 
@@ -48,8 +54,12 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //   [[function]] at, end  an entry decoded no further than end (exclusive); it also stops other walks
 //   [[switch]] at, targets  the targets of an indirect jmp, replacing table detection
 //   [xbe] xdk = build  includes <--xdk folder>/<build>/layout.toml
+//   [xbe] named = true  functions in [symbols] and [names] are called sub_<name>, not sub_<address>, and the DLL
+//     exports X86Symbols, every name's address in this image
+//   [names] name = address  the game's own functions the host replaces or calls, with [xbe] named
 //   [abi] name = ["esi", "stack", ...]  where a [symbols] function takes each API argument when the image does not
-//     use the convention the host declares: a register, or "stack" for the next stack slot, which the callee pops
+//     use the convention the host declares: a register, or "stack" for the next stack slot, which the callee pops;
+//     "skip" is a stack slot the callee pops that holds no API argument
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
     toml::table t;
     try {
@@ -87,6 +97,7 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     if (auto v = t["xbe"]["partitions"].value<int64_t>()) cfg.partitions = uint32_t(*v);
     if (auto v = t["xbe"]["gap_fill"].value<bool>()) cfg.gap_fill = *v;
     if (auto v = t["xbe"]["pointer_seeds"].value<bool>()) cfg.pointer_seeds = *v;
+    if (auto v = t["xbe"]["named"].value<bool>()) cfg.named = *v;
     if (auto a = t["xbe"]["code_sections"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.code_sections.push_back(*s);
@@ -100,7 +111,7 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
                                            uint32_t(r->get(1)->value<int64_t>().value_or(0))});
     if (auto f = t["functions"].as_table())
         for (auto& [k, v] : *f) cfg.functions[ParseAddr(k.str())] = v.value<std::string>().value_or("");
-    for (auto [key, out] : {std::pair{"symbols", &cfg.symbols}, std::pair{"data", &cfg.data}})
+    for (auto [key, out] : {std::pair{"symbols", &cfg.symbols}, std::pair{"data", &cfg.data}, std::pair{"names", &cfg.names}})
         if (auto f = t[key].as_table())
             for (auto& [k, v] : *f) (*out)[std::string(k.str())] = uint32_t(v.value<int64_t>().value_or(0));
     if (auto f = t["layout"].as_table())
@@ -119,9 +130,11 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             std::vector<std::string> locs;
             for (auto& x : *a) {
                 std::string s = x.value<std::string>().value_or("");
-                static const std::set<std::string> known{"stack", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"};
-                if (!known.count(s)) return fail("\"" + s + "\" is not stack, eax, ebx, ecx, edx, esi, edi or ebp");
-                if (s != "stack" && std::count(locs.begin(), locs.end(), s)) return fail(s + " holds two arguments");
+                static const std::set<std::string> known{"stack", "skip", "eax", "ebx", "ecx", "edx", "esi", "edi",
+                                                         "ebp"};
+                if (!known.count(s)) return fail("\"" + s + "\" is not a register, stack or skip");
+                bool slot = s == "stack" || s == "skip";
+                if (!slot && std::count(locs.begin(), locs.end(), s)) return fail(s + " holds two arguments");
                 locs.push_back(s);
             }
             cfg.abi[name] = locs;
@@ -166,12 +179,25 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
         }
     for (auto& [name, va] : cfg.symbols)
         if (va) cfg.functions.emplace(va, name);
+    for (auto& [name, va] : cfg.names)
+        if (va) cfg.functions.emplace(va, name);
     return true;
+}
+
+// config/missed.txt, as the executable wrote it (runtime/cpu/dispatch.cpp)
+static void LoadMissed(const fs::path& path, Config& cfg) {
+    std::ifstream f(path);
+    uint32_t entry = 0;
+    uint32_t va = 0;
+    while (f >> std::hex >> entry >> va) cfg.missed.emplace(entry, va);
 }
 
 // overrides that analysis could not apply are config mistakes
 static bool CheckOverrides(const Analysis& an) {
     bool ok = true;
+    for (auto& [entry, va] : an.cfg.missed)
+        if (entry == an.img.entry && !an.functions.count(va))
+            std::fprintf(stderr, "missed.txt: %08X is not code, the game called a bad pointer\n", va);
     for (auto& [at, end] : an.cfg.function_ends)
         if (!an.functions.count(at) || (end && end <= at)) {
             std::fprintf(stderr, "[[function]] %08X: not decodable code or end not above it\n", at);
@@ -192,6 +218,52 @@ static bool CheckOverrides(const Analysis& an) {
     return ok;
 }
 
+// ordinals the host's sources register
+static std::set<uint32_t> HostExports(const fs::path& sources) {
+    std::set<uint32_t> exports;
+    for (auto& e : fs::directory_iterator(sources)) {
+        if (e.path().extension() != ".cpp") continue;
+        std::ifstream f(e.path(), std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), {});
+        for (std::string macro : {"KERNEL_EXPORT(", "KERNEL_FASTCALL(", "KERNEL_DATA(", "RegisterExport("})
+            for (size_t at = text.find(macro); at != std::string::npos; at = text.find(macro, at + 1))
+                exports.insert(uint32_t(std::strtoul(text.c_str() + at + macro.size(), nullptr, 0)));
+    }
+    return exports;
+}
+
+// kernel imports the host does not have, with the first few instructions using each
+static void ReportMissingImports(const Analysis& an, const fs::path& xdk_dir) {
+    constexpr size_t kUses = 3;
+    fs::path sources = xdk_dir.parent_path() / "runtime" / "kernel";
+    if (!fs::is_directory(sources)) return;  // the player's PC, which has no SDK
+    std::set<uint32_t> exports = HostExports(sources);
+    std::map<uint32_t, std::set<uint32_t>> missing;  // by slot
+    uint32_t import = 0;
+    for (uint32_t slot = an.img.kernel_thunk; an.img.Read32(slot, import) && import; slot += 4)
+        if (!exports.count(import & 0x7FFFFFFF)) missing[slot];
+    if (missing.empty()) return;
+    for (auto& [va, unused] : an.insns_) {
+        ZydisDecodedInstruction insn;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!an.Decode(va, insn, ops)) continue;
+        for (uint32_t i = 0; i < insn.operand_count_visible; i++) {
+            if (ops[i].type != ZYDIS_OPERAND_TYPE_MEMORY || ops[i].mem.base != ZYDIS_REGISTER_NONE) continue;
+            auto slot = missing.find(uint32_t(ops[i].mem.disp.value));
+            if (slot != missing.end()) slot->second.insert(va);
+        }
+    }
+    std::fprintf(stderr, "kernel functions the SDK does not have yet, the game crashes if it calls one:\n");
+    for (auto& [slot, uses] : missing) {
+        an.img.Read32(slot, import);
+        std::fprintf(stderr, "  %u %s, used at", import & 0x7FFFFFFF, kernel::OrdinalName(import & 0x7FFFFFFF));
+        size_t shown = 0;
+        for (uint32_t va : uses)
+            if (shown++ < kUses) std::fprintf(stderr, " %08X", va);
+        std::fprintf(stderr, "\n");
+    }
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> args;
     fs::path xdk_dir;
@@ -208,10 +280,20 @@ int main(int argc, char** argv) {
     Config cfg;
     fs::path cfg_path = args[0];
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    LoadMissed(cfg_path.parent_path() / "missed.txt", cfg);
     if (cfg.library.empty()) {
         std::fprintf(stderr, "%s: [xbe] needs library = \"<exe>.dll\", the game code DLL the executable loads\n", args[0].c_str());
         return 1;
     }
+    if (!cfg.names.empty() && !cfg.named) {
+        std::fprintf(stderr, "%s: [names] needs [xbe] named = true\n", args[0].c_str());
+        return 1;
+    }
+    for (auto& [name, va] : cfg.names)
+        if (cfg.symbols.count(name)) {
+            std::fprintf(stderr, "%s: %s is in both [symbols] and [names]\n", args[0].c_str(), name.c_str());
+            return 1;
+        }
     for (auto& [name, locs] : cfg.abi)
         if (!cfg.symbols.count(name)) {
             std::fprintf(stderr, "%s: [abi] %s is not a [symbols] name\n", args[0].c_str(), name.c_str());
@@ -244,6 +326,7 @@ int main(int argc, char** argv) {
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return 1;
+    ReportMissingImports(an, xdk_dir);
     fs::create_directories(out_dir);
     CodeGen gen(an, out_dir);
     return gen.Run() ? 0 : 1;
