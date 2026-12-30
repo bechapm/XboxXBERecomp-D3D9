@@ -86,6 +86,7 @@ constexpr uint32_t kSub = 3;  // its source channel
 std::atomic<bool> g_surround{false};
 std::atomic<bool> g_mono{false};
 std::atomic<uint32_t> g_mode{kOutputAuto};
+std::atomic<bool> g_for_headphones{false};
 std::atomic<bool> g_mode_changed{false};
 std::atomic<bool> g_paused{false};
 
@@ -119,7 +120,7 @@ bool HasSurround(DWORD mask) {
 }
 
 bool WantSurround(uint32_t mode, DWORD mask) {
-    if (mode == kOutputAuto) return HasSurround(mask);
+    if (mode == kOutputAuto) return HasSurround(mask) && !g_for_headphones;
     return mode == kOutputSurround;
 }
 
@@ -343,6 +344,10 @@ bool IsMono() { return g_mono; }
 
 void SetOutputMode(uint32_t mode) {
     if (g_mode.exchange(mode) != mode) g_mode_changed = true;
+}
+
+void SetForHeadphones(bool on) {
+    if (g_for_headphones.exchange(on) != on) g_mode_changed = true;
 }
 
 void SetPaused(bool paused) { g_paused = paused; }

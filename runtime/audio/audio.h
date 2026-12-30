@@ -24,6 +24,10 @@ constexpr uint32_t kOutputStereo = 1;
 constexpr uint32_t kOutputSurround = 2;
 constexpr uint32_t kOutputMono = 3;
 void SetOutputMode(uint32_t mode);
+// Any thread: the mix is made for headphones (acoustics::SetHeadphones), each sound already placed in its two ears. On
+// automatic it then stays stereo on a device with 5.1 speakers too, as a virtual 5.1 headset is one: split over the front
+// and back pairs those ears are placed a second time (30 Dec 2026). A 5.1 output picked by hand is kept
+void SetForHeadphones(bool on);
 void SetPaused(bool paused);  // any thread: the output stops and holds its queue
 
 // for the sound capture: what was left to play when the last block was asked for, and how often nothing was
