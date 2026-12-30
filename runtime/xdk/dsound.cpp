@@ -4199,9 +4199,12 @@ uint32_t Play(std::shared_ptr<const Sample> sample, const Shot& shot) {
     v.max_dist = shot.max_distance;
     v.host_gain = std::max(shot.volume, 1.0f);
     v.volume_mb = shot.volume > 0 ? LevelOf(shot.volume) : kSilent;
-    // the crosstalk pairs, which a 3D voice's two ears play
+    // the crosstalk pairs in the library's order, the left ear's two and then the right's: in the bins' own order the
+    // right ear played at the back pair's level, silent on a stereo console
+    static constexpr uint8_t kEarBins[4] = {kCrosstalkFrontLeft, kCrosstalkBackLeft, kCrosstalkFrontRight,
+                                            kCrosstalkBackRight};
     v.nbins = 4;
-    for (uint8_t k = 0; k < v.nbins; k++) v.bin[k] = uint8_t(kCrosstalkFrontLeft + k);
+    std::copy_n(kEarBins, v.nbins, v.bin);
     StartSound(v);
     v.playing = true;
     g_host_voices++;
