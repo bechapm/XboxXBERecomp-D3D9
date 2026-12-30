@@ -246,6 +246,9 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
     using Clock = std::chrono::steady_clock;
     constexpr uint32_t kBufferFrames = kFrames * kSteps;
     constexpr uint32_t kPass = kRate / 100 / kBufferFrames;  // buffers XAudio2 takes at once, every 10 ms
+    // never less than two passes: a block heard through the level is 10 ms mixed at once, and with one pass queued a
+    // player's 82 minute session ran dry 13 times, every 7 minutes as the queue went back to it (29 Dec 2026)
+    constexpr uint32_t kLeastAhead = 2 * kPass;
     constexpr uint32_t kMostAhead = 10 * kPass;
     constexpr auto kSettle = std::chrono::minutes(2);
     // one slot more than can be queued, so the one being filled is never one XAudio2 still reads
@@ -279,7 +282,7 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
         filled = 0;
         queued++;
     };
-    uint32_t ahead = kPass;  // buffers left in the queue after a pass
+    uint32_t ahead = kLeastAhead;  // buffers left in the queue after a pass
     uint32_t least = ahead;  // fewest that were left since the last change
     while (queued < ahead + kPass) mix();
     out.voice->Start();
@@ -320,7 +323,7 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
             LOGR("audio: output starved, queueing %u ms", ahead * kBufferFrames * 1000 / kRate);
         }
         if (starved || last_pass - changed > kSettle) {
-            if (!starved && least) ahead -= (least - 1) / kPass * kPass;
+            if (!starved && least) ahead = std::max(ahead - (least - 1) / kPass * kPass, kLeastAhead);
             least = ahead;
             changed = last_pass;
         }
