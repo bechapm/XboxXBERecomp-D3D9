@@ -14,6 +14,7 @@
 #endif
 
 #include "audio/acoustics.h"
+#include "audio/audio.h"
 #include "audio/bounces.h"
 
 #include <algorithm>
@@ -1433,6 +1434,7 @@ void SetHeadphones(bool on) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (on != g_headphones) LOGR("acoustics: headphones %s", on ? "on" : "off");
     g_headphones = on;
+    SetForHeadphones(on);
     if (on && g_state >= 0) {
         Start();
         g_wake.notify_one();

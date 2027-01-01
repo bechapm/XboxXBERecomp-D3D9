@@ -21,5 +21,6 @@ bool IsSurround() { return false; }
 bool IsMono() { return false; }
 void SetOutputMode(uint32_t) {}
 void SetPaused(bool) {}
+void SetForHeadphones(bool) {}
 
 }  // namespace audio
