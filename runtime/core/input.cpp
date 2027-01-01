@@ -625,7 +625,7 @@ Pad Poll(int port) {
         Merge(p, g_kbm);
     }
     // the keyboard and mouse stand in for a controller on their port, so the title never sees it unplugged
-    if (app::kGame.keyboard && port == app::KeyboardPort()) p.connected = true;
+    if (app::kGame.keyboard.has_value() && port == app::KeyboardPort()) p.connected = true;
     testdrive::Pad(port, p);
     if (app::kGame.pad) app::kGame.pad(port, p);
     return p;
