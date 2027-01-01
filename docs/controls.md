@@ -138,6 +138,37 @@ if (p.presses[0] != last.presses[0] && p.inside) Click(p.x * 640, p.y * 480);
 last = p;
 ```
 
+## A game's own page
+
+A game can draw its own key bindings page. A control's keys are read and changed at once with `input::Bindings("a")`
+and `input::SetBindings("a", {'E', VK_RETURN})`, and `app::Save()` keeps them in `[controls]`. A source is a Windows
+virtual key, or `input::kMouseSource` and on for the mouse. `input::DefaultBindings` is what the control has with nothing
+in the settings file, `input::SourceLabel` the name to show and `input::SourceText` the settings file's.
+
+"Press a key" is a capture:
+
+```cpp
+input::CaptureBegin();                       // the player chose a slot
+if (int key = input::CaptureRead()) {        // each frame: what was pressed, 0 while nothing was
+    if (key != VK_ESCAPE) input::SetBindings("a", {key});
+    input::CaptureEnd();
+}
+```
+
+From begin to end no key, mouse button or wheel notch reaches the controls or the pointer, and the first one pressed in
+the game's window is the capture's: left and right Shift, Ctrl and Alt told apart, AltGr without the Ctrl it brings. What
+is still down at the end presses nothing until it is let go. Alt+F4 still closes the window. A pad is not stopped, so the
+game can let its B cancel.
+
+`input::MenuControls(true)` while a menu is up puts the game's default controls in place of the player's, so the menus'
+keys work whatever they are bound to in play. A key held as it changes, and bound differently, is off until it is let go.
+
+A game that reads a key itself asks `input::SourceHeld(key)`, which leaves out what an overlay, the pointer or a capture
+has taken. An Alt key bound to a control no longer opens the window's menu when it is pressed alone.
+
+A test run presses keys as the hardware would with `INPUT:key:E` or `INPUT:mouse:left` in a pad script
+(`runtime/core/testdrive.h`): through the bindings and captures, with the window in front or not.
+
 ## For game repos
 
 ```cpp

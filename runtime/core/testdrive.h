@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 #include "core/input.h"
 
@@ -12,7 +14,9 @@
 // the frame it is read (3 by default) and removed; a file "snap" saves the next presented frame as snap_<n>.bmp in
 // the folder (Direct3D 9) and is removed. BUTTONS joined by +: UP DOWN LEFT RIGHT START BACK A B X Y BLACK WHITE LT
 // RT L3 R3, LS LSD LSL LSR (the left stick up, down, left, right), RS RSD RSL RSR, KEY:<name or #vk> (a key, for
-// the game's own key reads through testdrive::KeyHeld).
+// the game's own key reads through testdrive::KeyHeld), INPUT:<key:NAME or mouse:NAME> (a key, mouse button or wheel
+// notch as the settings file's [controls] name them, through the player's bindings and input::Capture, as if the
+// hardware had sent it; the window need not be in front).
 //
 // XBE_LOCKSTEP set: one vertical blank for each present, and the guest's clocks move 1/60 s a present, so a slow
 // renderer reaches the same game frames as a fast one. A load that presents nothing gets the real clock after 2 s.
@@ -23,6 +27,7 @@ bool Lockstep();
 uint64_t ClockNs();                 // the guest's time since boot, kept by presents under XBE_LOCKSTEP
 void Pad(int port, input::Pad& p);  // input::Poll, before GameInfo::pad: controller 1 gets the scripted presses
 bool KeyHeld(int vk);               // a scripted key, for code that reads the keyboard itself
+std::vector<std::string> Inputs();  // the INPUT: names held now, for input.cpp
 void Presented();                   // each present: counts frames, reads the folder
 bool SnapDue();                     // a frame is to be saved: the renderer then calls Snap
 void SnapAs(const char* name);      // the next presented frame goes to <name>.bmp in XBE_TEST_DIR

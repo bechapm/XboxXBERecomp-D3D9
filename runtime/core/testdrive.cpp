@@ -218,6 +218,21 @@ bool KeyHeld(int vk) {
     return held;
 }
 
+std::vector<std::string> Inputs() {
+    std::vector<std::string> names;
+    double t = double(g_frames.load());
+    auto add = [&](const Press& x) {
+        if (!Active(x, t)) return;
+        Each(x.buttons, [&](const std::string& b) {
+            if (b.rfind("INPUT:", 0) == 0) names.push_back(b.substr(6));
+        });
+    };
+    std::lock_guard lock(g_lock);
+    for (const Press& x : g_script) add(x);
+    for (const Press& x : g_live) add(x);
+    return names;
+}
+
 void Presented() {
     if (!On()) return;
     if (Lockstep()) {

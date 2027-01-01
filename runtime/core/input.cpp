@@ -118,6 +118,11 @@ constexpr int kMouseVk[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_
 constexpr int kMouseFirst = 0x100, kWheelUp = kMouseFirst + 5, kWheelDown = kMouseFirst + 6;
 
 std::vector<int> g_controls[kControlCount];  // sources, under g_lock
+std::vector<int> g_defaults[kControlCount];  // the same with nothing from the settings file
+bool g_menu_controls = false;                // MenuControls: the defaults stand in for the player's, under g_lock
+std::atomic<uint32_t> g_version{0};          // ControlsVersion
+constexpr int kNoCapture = -1;
+std::atomic<int> g_capture{kNoCapture};      // Capture: waiting at 0, then the source pressed
 HWND g_hwnd = nullptr;
 bool g_captured = false;  // mouse_look holds the pointer in the window, window thread
 
@@ -259,32 +264,85 @@ void LookAxes(float out[2]) {
     out[1] = g_look_out[1];
 }
 
+// a test run's keys and mouse buttons (testdrive, INPUT:), which stand for the hardware's: under g_lock
+std::vector<int> g_scripted;
+
+bool Scripted(int src) { return std::find(g_scripted.begin(), g_scripted.end(), src) != g_scripted.end(); }
+
+// the first press since a capture began is the one it is given, under g_lock. What was pressed stays off the controls
+// until it is let go, or the key chosen for fire would fire
+void Captured(int src) {
+    if (g_capture != 0) return;
+    g_capture = src;
+    if (src < kMouseFirst) g_keys_blocked[src] = true;
+}
+
+void TurnWheel(int notches) {
+    WheelWay& w = g_wheel[notches > 0 ? 0 : 1];
+    w.pending = std::min(w.pending + std::abs(notches), kWheelMaxPending);
+}
+
+// this poll's scripted sources; a new one is a press, as its window message would be
+void ReadScripted() {
+    if (!testdrive::On()) return;
+    std::vector<int> now;
+    for (const std::string& text : testdrive::Inputs())
+        if (int src = Source(text)) now.push_back(src);
+    for (int src : now) {
+        if (Scripted(src)) continue;
+        if (g_capture == 0) Captured(src);
+        else if (src == kWheelUp || src == kWheelDown) {
+            if (g_want) g_wheel_total += src == kWheelUp ? 1 : -1;
+            else TurnWheel(src == kWheelUp ? 1 : -1);
+        }
+    }
+    g_scripted = std::move(now);
+}
+
+// whether a key is down for the controls, under g_lock. One an overlay, a capture or a change of controls took stays
+// off until it is let go: typing in an overlay does not walk the player after
+bool KeyDown(int vk, bool front) {
+    bool down = Scripted(vk) || (front && (GetAsyncKeyState(vk) & 0x8000));
+    bool taken = g_keys_elsewhere || g_capture != kNoCapture;
+    if (taken || g_keys_blocked[vk]) {
+        g_keys_blocked[vk] = down || taken;
+        return false;
+    }
+    return down;
+}
+
+bool InFront() { return g_hwnd && GetForegroundWindow() == g_hwnd; }
+
 Pad g_kbm;  // the keyboard and mouse's part of controller 1 at its last poll, under g_lock
 
 // keys only reach the game while its window is in front, mouse buttons while the pointer is over it too
 void ReadKeyboardMouse(Pad& p) {
     p.connected = true;
-    if (!g_hwnd || GetForegroundWindow() != g_hwnd) return;
+    // a key held back is free once it is up, whether or not a control has it now: one chosen for play in a menu, where
+    // it does nothing, would otherwise lose its first press
+    if (!g_keys_elsewhere && g_capture == kNoCapture)
+        for (int vk = 1; vk < kMouseFirst; vk++)
+            if (g_keys_blocked[vk] && !Scripted(vk) && !(GetAsyncKeyState(vk) & 0x8000)) g_keys_blocked[vk] = false;
+    bool front = InFront();
+    if (!front && g_scripted.empty()) return;
     POINT pt;
-    bool over = g_captured || (GetCursorPos(&pt) && WindowFromPoint(pt) == g_hwnd);
+    bool over = front && (g_captured || (GetCursorPos(&pt) && WindowFromPoint(pt) == g_hwnd));
     uint64_t now = SDL_GetTicks();
     bool wheel[2] = {WheelHeld(g_wheel[0], now), WheelHeld(g_wheel[1], now)};
     // a button the pointer took stays its own until let go: the click that closed a menu does not fire
-    uint8_t mouse = MouseHeld();
-    if (g_want) g_blocked = 0x1F;
-    else g_blocked &= mouse;
+    uint8_t mouse = over ? MouseHeld() : 0;
+    for (int i = 0; i < 5; i++)
+        if (Scripted(kMouseFirst + i)) mouse |= uint8_t(1 << i);
+    if (g_want || g_capture != kNoCapture) g_blocked = 0x1F;
+    else g_blocked &= over ? mouse : uint8_t(mouse | MouseHeld());
+    const std::vector<int>* controls = g_menu_controls ? g_defaults : g_controls;
     int sticks[4] = {};  // left x, left y, right x, right y
     for (int c = 0; c < kControlCount; c++) {
         bool held = false;
-        for (int src : g_controls[c]) {
+        for (int src : controls[c]) {
             if (src == kWheelUp || src == kWheelDown) held |= wheel[src - kWheelUp];
-            else if (src >= kMouseFirst) held |= over && (mouse & ~g_blocked & (1 << (src - kMouseFirst)));
-            else if (src > 0 && src < 256) {
-                // a key the overlay took stays its own until let go: typing in it does not walk the player after
-                bool down = (GetAsyncKeyState(src) & 0x8000) != 0;
-                if (g_keys_elsewhere || g_keys_blocked[src]) g_keys_blocked[src] = down || g_keys_elsewhere;
-                else held |= down;
-            }
+            else if (src >= kMouseFirst) held |= (mouse & ~g_blocked & (1 << (src - kMouseFirst))) != 0;
+            else if (src > 0 && src < 256) held |= KeyDown(src, front);
         }
         if (!held) continue;
         if (c < kAnalogFirst) p.buttons |= uint16_t(1 << c);
@@ -399,6 +457,8 @@ void LoadControls(const void* table) {
     std::vector<int> controls[kControlCount];
     for (auto [control, keys] : kBuiltIn) Bind(controls, control, Words(keys));
     for (auto [control, keys] : app::kGame.controls) Bind(controls, control, Words(keys));
+    std::vector<int> defaults[kControlCount];
+    std::copy(std::begin(controls), std::end(controls), std::begin(defaults));
     if (const auto* t = static_cast<const toml::table*>(table)) {
         for (auto&& [key, node] : *t) {
             std::vector<std::string> sources;
@@ -412,7 +472,11 @@ void LoadControls(const void* table) {
         }
     }
     std::lock_guard lock(g_lock);
-    for (int c = 0; c < kControlCount; c++) g_controls[c] = std::move(controls[c]);
+    for (int c = 0; c < kControlCount; c++) {
+        g_controls[c] = std::move(controls[c]);
+        g_defaults[c] = std::move(defaults[c]);
+    }
+    g_version++;
 }
 
 void SaveControls(void* table) {
@@ -423,6 +487,76 @@ void SaveControls(void* table) {
         for (int src : g_controls[c]) sources.push_back(SourceName(src));
         t.insert(kControls[c], std::move(sources));
     }
+}
+
+std::vector<int> Bindings(const char* control) {
+    int c = ControlIndex(control);
+    std::lock_guard lock(g_lock);
+    return c < 0 ? std::vector<int>{} : g_controls[c];
+}
+
+std::vector<int> DefaultBindings(const char* control) {
+    int c = ControlIndex(control);
+    std::lock_guard lock(g_lock);
+    return c < 0 ? std::vector<int>{} : g_defaults[c];
+}
+
+void SetBindings(const char* control, const std::vector<int>& sources) {
+    int c = ControlIndex(control);
+    if (c < 0) return;
+    std::lock_guard lock(g_lock);
+    g_controls[c].clear();
+    for (int src : sources)
+        if (src > 0 && src <= kWheelDown && g_controls[c].size() < kMaxSources) g_controls[c].push_back(src);
+    g_version++;
+}
+
+uint32_t ControlsVersion() { return g_version; }
+
+void MenuControls(bool on) {
+    std::lock_guard lock(g_lock);
+    if (g_menu_controls == on) return;
+    g_menu_controls = on;
+    // a key held across the change keeps to what it was pressed for: one that means something else now is off until it
+    // is let go (Enter on a menu's last row does not fire for a player who has fire on it)
+    bool mine[kControlCount], theirs[kControlCount];
+    for (int vk = 1; vk < kMouseFirst; vk++) {
+        bool same = true;
+        for (int c = 0; c < kControlCount; c++) {
+            mine[c] = std::find(g_controls[c].begin(), g_controls[c].end(), vk) != g_controls[c].end();
+            theirs[c] = std::find(g_defaults[c].begin(), g_defaults[c].end(), vk) != g_defaults[c].end();
+            same &= mine[c] == theirs[c];
+        }
+        if (!same && (Scripted(vk) || (InFront() && (GetAsyncKeyState(vk) & 0x8000)))) g_keys_blocked[vk] = true;
+    }
+}
+
+void CaptureBegin() {
+    std::lock_guard lock(g_lock);
+    g_capture = 0;
+}
+
+int CaptureRead() { return std::max(g_capture.load(), 0); }
+
+bool Capturing() { return g_capture != kNoCapture; }
+
+void CaptureEnd() {
+    std::lock_guard lock(g_lock);
+    if (g_capture == kNoCapture) return;
+    g_capture = kNoCapture;
+    // whatever is still down was for the capture
+    for (int vk = 1; vk < kMouseFirst; vk++)
+        if (Scripted(vk) || (InFront() && (GetAsyncKeyState(vk) & 0x8000))) g_keys_blocked[vk] = true;
+    g_wheel[0] = g_wheel[1] = WheelWay{};
+}
+
+bool SourceHeld(int src) {
+    std::lock_guard lock(g_lock);
+    if (src <= 0 || src >= kWheelUp) return false;
+    if (src < kMouseFirst) return KeyDown(src, InFront());
+    uint8_t bit = uint8_t(1 << (src - kMouseFirst));
+    if (g_want || g_capture != kNoCapture || (g_blocked & bit)) return false;
+    return Scripted(src) || (InFront() && (MouseHeld() & bit));
 }
 
 Pad KeyboardMouse() {
@@ -453,9 +587,75 @@ void Window(void* hwnd) {
     if (GetForegroundWindow() == g_hwnd) Capture(true);  // shown before this, its activation went by
 }
 
-bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
-    if (hwnd != g_hwnd || !app::Get().keyboard_mouse) return false;
+namespace {
+
+// the key a WM_KEYDOWN is for, left and right Shift, Ctrl and Alt told apart; 0 for AltGr's extra Ctrl
+int MessageKey(uintptr_t wp, intptr_t lp) {
+    bool extended = (lp & (1 << 24)) != 0;
+    switch (wp) {
+        case VK_SHIFT: return int(MapVirtualKeyW(UINT(lp >> 16) & 0xFF, MAPVK_VSC_TO_VK_EX));
+        case VK_MENU: return extended ? VK_RMENU : VK_LMENU;
+        case VK_CONTROL: {
+            if (extended) return VK_RCONTROL;
+            // keyboards with an AltGr send a left Ctrl just before it, at the same time
+            MSG next;
+            DWORD at = DWORD(GetMessageTime());
+            if (PeekMessageW(&next, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) && next.time == at &&
+                (next.message == WM_KEYDOWN || next.message == WM_SYSKEYDOWN) && next.wParam == VK_MENU &&
+                (next.lParam & (1 << 24)))
+                return 0;
+            return VK_LCONTROL;
+        }
+    }
+    return int(wp) < kMouseFirst ? int(wp) : 0;
+}
+
+// a capture's share of the window's messages; true takes one
+bool CaptureMessage(uint32_t msg, uintptr_t wp, intptr_t lp) {
+    std::lock_guard lock(g_lock);
     switch (msg) {
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            if (wp == VK_F4 && msg == WM_SYSKEYDOWN && (lp & (1 << 29))) return false;  // Alt+F4 still closes
+            // a repeat is of a key held since before, such as the Enter that began this
+            if (int vk = lp & (1 << 30) ? 0 : MessageKey(wp, lp)) Captured(vk);
+            return true;
+        case WM_LBUTTONDOWN: Captured(kMouseFirst); return true;
+        case WM_RBUTTONDOWN: Captured(kMouseFirst + 1); return true;
+        case WM_MBUTTONDOWN: Captured(kMouseFirst + 2); return true;
+        case WM_XBUTTONDOWN: Captured(kMouseFirst + 2 + GET_XBUTTON_WPARAM(wp)); return true;
+        case WM_LBUTTONDBLCLK: Captured(kMouseFirst); return true;
+        case WM_RBUTTONDBLCLK: Captured(kMouseFirst + 1); return true;
+        case WM_MBUTTONDBLCLK: Captured(kMouseFirst + 2); return true;
+        case WM_XBUTTONDBLCLK: Captured(kMouseFirst + 2 + GET_XBUTTON_WPARAM(wp)); return true;
+        case WM_MOUSEWHEEL: Captured(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? kWheelUp : kWheelDown); return true;
+    }
+    return false;
+}
+
+// an Alt key is one of the controls: pressed alone it would open the window's menu, and the game would stop for it
+bool AltBound() {
+    std::lock_guard lock(g_lock);
+    for (const auto& sources : g_controls)
+        for (int src : sources)
+            if (src == VK_MENU || src == VK_LMENU || src == VK_RMENU) return true;
+    return false;
+}
+
+}  // namespace
+
+bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
+    if (hwnd != g_hwnd) return false;
+    if (Capturing() && CaptureMessage(msg, wp, lp)) {
+        *result = 0;
+        return true;
+    }
+    if (!app::Get().keyboard_mouse) return false;
+    switch (msg) {
+        case WM_SYSCOMMAND:
+            if ((wp & 0xFFF0) != SC_KEYMENU || !AltBound()) return false;
+            *result = 0;
+            return true;
         case WM_INPUT: {
             RAWINPUT ri;
             UINT size = sizeof(ri);
@@ -484,8 +684,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
             int notches = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
             std::lock_guard lock(g_lock);
             g_last = Device::mouse;
-            WheelWay& w = g_wheel[notches > 0 ? 0 : 1];
-            w.pending = std::min(w.pending + std::abs(notches), kWheelMaxPending);
+            if (notches) TurnWheel(notches);
             *result = 0;
             return true;
         }
@@ -618,6 +817,10 @@ Pad Poll(int port) {
         if (active && !g_pad_active) Used(Device::pad);
         g_pad_active = active;
     }
+    if (port == 0) {
+        std::lock_guard lock(g_lock);
+        ReadScripted();
+    }
     if (port == 0 && app::Get().keyboard_mouse) {
         std::lock_guard lock(g_lock);
         g_kbm = Pad{};
@@ -737,6 +940,11 @@ std::string KeyName(int vk) {
         if (vk == kMouseVk[i]) return MouseName(i);
     UINT sc = MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC_EX);  // 0xE0 in the high byte for the keys left of the numbers
     if (!sc) return "";
+    // the keys between the letters and the number pad share their codes with it, and come back as the pad's ("Num 4")
+    switch (vk) {
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: case VK_INSERT: case VK_DELETE: case VK_HOME: case VK_END:
+        case VK_PRIOR: case VK_NEXT: case VK_NUMLOCK: case VK_DIVIDE: sc |= 0xE000;
+    }
     wchar_t name[64];
     int n = GetKeyNameTextW(LONG((sc & 0xFF) << 16 | ((sc & 0xFF00) ? 1 << 24 : 0)), name, int(std::size(name)));
     if (n <= 0) return "";
@@ -753,7 +961,16 @@ std::string ControlName(const char* control) {
         if (c < 0 || g_controls[c].empty()) return "";
         src = g_controls[c][0];
     }
+    return SourceLabel(src);
+}
+
+std::string SourceLabel(int src) {
+    if (src > kWheelDown) return "";
     return src >= kMouseFirst ? MouseName(src - kMouseFirst) : KeyName(src);
 }
+
+std::string SourceText(int src) { return src > 0 && src <= kWheelDown ? SourceName(src) : ""; }
+
+int SourceOf(const std::string& text) { return Source(text); }
 
 }  // namespace input
