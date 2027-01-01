@@ -679,12 +679,15 @@ struct DeclElement {
     bool swap = false;  // converted: red and blue change places
 };
 
-// the shader that turns the frame into the gamma corrected picture, drawn over a screen quad
+// the shader that turns the frame into the gamma corrected picture, drawn over a screen quad. A colour past white (only a
+// float target holds one, ScreenFormat) goes as far past the ramp's last entry: up to white the factor is 1
 const char* kGammaHlsl = R"(sampler2D frame : register(s0);
 sampler2D ramp : register(s1);
 float4 main(float2 uv : TEXCOORD0) : COLOR0 {
-    float3 c = tex2D(frame, uv).rgb * (255.0 / 256.0) + 0.5 / 256.0;  // entry n at its texel's centre
-    return float4(tex2D(ramp, float2(c.r, 0.5)).r, tex2D(ramp, float2(c.g, 0.5)).g, tex2D(ramp, float2(c.b, 0.5)).b, 1);
+    float3 f = tex2D(frame, uv).rgb;
+    float3 c = saturate(f) * (255.0 / 256.0) + 0.5 / 256.0;  // entry n at its texel's centre
+    float3 g = float3(tex2D(ramp, float2(c.r, 0.5)).r, tex2D(ramp, float2(c.g, 0.5)).g, tex2D(ramp, float2(c.b, 0.5)).b);
+    return float4(g * max(f, 1), 1);
 }
 )";
 
@@ -840,6 +843,7 @@ private:
     uint32_t RingVertices(const void* src, uint32_t bytes, void** write = nullptr);
     float TargetScale() const;
     bool ScreenSized(uint32_t gw, uint32_t gh) const { return gw == guest_w_ && gh == guest_h_; }
+    D3DFORMAT ScreenFormat() const;
     float RenderTargetShift() const;
     // visibility tests
     IDirect3DQuery9* BeginCountedDraw(const State& s);
@@ -1310,14 +1314,46 @@ void D3D9Backend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator i
     targets_.erase(it);
 }
 
+// The screen's targets are 8 bit, as the console's. A back buffer of half floats, which this renderer never asks for, is a
+// tool's that shows the picture on an HDR display and may draw colours past white into the title's screen: that is half
+// floats too then, or they would end at white before they got to the back buffer. The title's own draws end at white in
+// either (the pixel shaders' output is saturated)
+D3DFORMAT D3D9Backend::ScreenFormat() const {
+    ComPtr<IDirect3DSurface9> bb;
+    D3DSURFACE_DESC d;
+    bool wide = SUCCEEDED(dev_->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && SUCCEEDED(bb->GetDesc(&d)) &&
+                d.Format == D3DFMT_A16B16G16R16F;
+    return wide ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
+}
+
+D3DFORMAT FormatOf(IDirect3DSurface9* s) {
+    D3DSURFACE_DESC d;
+    return s && SUCCEEDED(s->GetDesc(&d)) ? d.Format : D3DFMT_A8R8G8B8;
+}
+
+// s, or for a surface of half floats an 8 bit copy of it, which ends at white: for what reads pixels back
+ComPtr<IDirect3DSurface9> EightBit(IDirect3DDevice9* dev, IDirect3DSurface9* s) {
+    ComPtr<IDirect3DSurface9> copy = s;
+    D3DSURFACE_DESC d;
+    if (!s || FAILED(s->GetDesc(&d)) || d.Format != D3DFMT_A16B16G16R16F) return copy;
+    copy.Reset();
+    if (FAILED(dev->CreateRenderTarget(d.Width, d.Height, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &copy,
+                                       nullptr)) ||
+        FAILED(dev->StretchRect(s, nullptr, copy.Get(), nullptr, D3DTEXF_POINT))) {
+        copy.Reset();
+    }
+    return copy;
+}
+
 // the host surface of a new target at render scale, cleared
 bool D3D9Backend::CreateTargetResource(Target& t) {
     // the screen's size: at the picture's shape, which is the back buffer's
     t.w = std::max(1u, uint32_t(std::lround(t.gw * scale_ * (ScreenSized(t.gw, t.gh) ? wide_ : 1.0f))));
     t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
     if (!t.depth) {
-        if (FAILED(dev_->CreateTexture(t.w, t.h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t.tex,
-                                       nullptr))) {
+        D3DFORMAT fmt = ScreenSized(t.gw, t.gh) ? ScreenFormat() : D3DFMT_A8R8G8B8;
+        if (fmt != D3DFMT_A8R8G8B8) LOG_FIRST(1, "d3d9: the back buffer is half floats, and so the screen's targets");
+        if (FAILED(dev_->CreateTexture(t.w, t.h, 1, D3DUSAGE_RENDERTARGET, fmt, D3DPOOL_DEFAULT, &t.tex, nullptr))) {
             return false;
         }
         t.tex->GetSurfaceLevel(0, &t.surf);
@@ -1424,7 +1460,11 @@ bool D3D9Backend::PartTargets() {
 bool D3D9Backend::PartSide(const Target& like) {
     Target& t = part_.side;
     Target& z = part_.side_ds;
-    if (t.surf && z.surf && t.gw == like.gw && t.gh == like.gh && t.w == like.w && t.h == like.h) return true;
+    D3DFORMAT fmt = FormatOf(like.surf.Get());
+    if (t.surf && z.surf && t.gw == like.gw && t.gh == like.gh && t.w == like.w && t.h == like.h &&
+        FormatOf(t.surf.Get()) == fmt) {
+        return true;
+    }
     t = z = Target{};
     for (Target* p : {&t, &z}) {
         p->gw = like.gw;
@@ -1433,8 +1473,8 @@ bool D3D9Backend::PartSide(const Target& like) {
         p->h = like.h;
     }
     z.depth = true;
-    bool made = SUCCEEDED(dev_->CreateTexture(t.w, t.h + 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
-                                              D3DPOOL_DEFAULT, &t.tex, nullptr)) &&
+    bool made = SUCCEEDED(dev_->CreateTexture(t.w, t.h + 1, 1, D3DUSAGE_RENDERTARGET, fmt, D3DPOOL_DEFAULT,
+                                              &t.tex, nullptr)) &&
                 SUCCEEDED(t.tex->GetSurfaceLevel(0, &t.surf)) &&
                 SUCCEEDED(dev_->CreateDepthStencilSurface(z.w, z.h + 1, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE,
                                                           &z.surf, nullptr));
@@ -1758,8 +1798,8 @@ void D3D9Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, ui
 
 // the texture a draw reads the target it renders to through; CopyFeedback fills it
 IDirect3DTexture9* D3D9Backend::Feedback(Target& t) {
-    if (!t.fb && FAILED(dev_->CreateTexture(t.w, t.h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
-                                            &t.fb, nullptr))) {
+    if (!t.fb && FAILED(dev_->CreateTexture(t.w, t.h, 1, D3DUSAGE_RENDERTARGET, FormatOf(t.surf.Get()),
+                                            D3DPOOL_DEFAULT, &t.fb, nullptr))) {
         return nullptr;
     }
     return t.fb.Get();
@@ -4328,7 +4368,9 @@ void D3D9Backend::ApplySettings() {
     LOGE("d3d9: reset refused (%08X), the back buffer stays %ux%u", unsigned(hr), bb_w_, bb_h_);
 }
 
-void D3D9Backend::SnapBackBuffer(IDirect3DSurface9* bb) {
+void D3D9Backend::SnapBackBuffer(IDirect3DSurface9* from) {
+    ComPtr<IDirect3DSurface9> eight = EightBit(dev_.Get(), from);
+    IDirect3DSurface9* bb = eight.Get();
     D3DSURFACE_DESC d;
     ComPtr<IDirect3DSurface9> sys;
     D3DLOCKED_RECT lr;
@@ -4342,8 +4384,43 @@ void D3D9Backend::SnapBackBuffer(IDirect3DSurface9* bb) {
     sys->UnlockRect();
 }
 
+float HalfToFloat(uint16_t h) {
+    int e = h >> 10 & 31, m = h & 1023;
+    float v = e == 31 ? 65536.0f : e ? std::ldexp(float(1024 + m), e - 25) : std::ldexp(float(m), -24);
+    return h & 0x8000 ? -v : v;
+}
+
+// of a surface of half floats: the brightest colour and the share of pixels past white, or nothing
+std::string PastWhite(IDirect3DDevice9* dev, IDirect3DSurface9* rt) {
+    D3DSURFACE_DESC d;
+    ComPtr<IDirect3DSurface9> sys;
+    D3DLOCKED_RECT lr;
+    if (!rt || FAILED(rt->GetDesc(&d)) || d.Format != D3DFMT_A16B16G16R16F ||
+        FAILED(dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) ||
+        FAILED(dev->GetRenderTargetData(rt, sys.Get())) || FAILED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+        return "";
+    }
+    float top = 0;
+    uint64_t past = 0;
+    for (uint32_t y = 0; y < d.Height; y++) {
+        const uint16_t* px = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch);
+        for (uint32_t x = 0; x < d.Width; x++, px += 4) {
+            float c = std::max({HalfToFloat(px[0]), HalfToFloat(px[1]), HalfToFloat(px[2])});
+            top = std::max(top, c);
+            past += c > 1.002f;
+        }
+    }
+    sys->UnlockRect();
+    char text[64];
+    std::snprintf(text, sizeof(text), ", brightest %.3f, %.2f%% past white", top,
+                  100.0 * double(past) / (double(d.Width) * d.Height));
+    return text;
+}
+
 // the mean colour and the share of pixels not black of a render target, for the early reports
-std::string PixelStats(IDirect3DDevice9* dev, IDirect3DSurface9* rt) {
+std::string PixelStats(IDirect3DDevice9* dev, IDirect3DSurface9* from) {
+    ComPtr<IDirect3DSurface9> eight = EightBit(dev, from);
+    IDirect3DSurface9* rt = eight.Get();
     D3DSURFACE_DESC d;
     ComPtr<IDirect3DSurface9> sys;
     D3DLOCKED_RECT lr;
@@ -4366,7 +4443,7 @@ std::string PixelStats(IDirect3DDevice9* dev, IDirect3DSurface9* rt) {
     char text[96];
     std::snprintf(text, sizeof(text), "mean rgb %u %u %u, %.1f%% not black", unsigned(sum[2] / n), unsigned(sum[1] / n),
                   unsigned(sum[0] / n), 100.0 * double(lit) / double(n));
-    return text;
+    return text + PastWhite(dev, from);
 }
 
 void D3D9Backend::Present(const Surface& front) {
@@ -4475,7 +4552,8 @@ void D3D9Backend::Sync(uint32_t data, uint32_t) {
     Scene(false);
     ComPtr<IDirect3DSurface9> down;
     IDirect3DSurface9* src = t.surf.Get();
-    if (t.w != t.gw || t.h != t.gh) {
+    // and as 8 bits: a half float screen's too
+    if (t.w != t.gw || t.h != t.gh || FormatOf(src) != D3DFMT_A8R8G8B8) {
         if (FAILED(dev_->CreateRenderTarget(t.gw, t.gh, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &down,
                                             nullptr))) {
             return;
