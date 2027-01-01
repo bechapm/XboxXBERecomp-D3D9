@@ -18,6 +18,7 @@ struct Shot {
     bool relative = false;  // pos is from the listener, turned with it (DS3DMODE_HEADRELATIVE)
     float volume = 1;       // linear
     float pitch = 1;        // the sample's rate times this
+    float gain = 1;         // a loop's samples times this, for a quiet recording
     float min_distance = 1, max_distance = 1e9f;  // whole within min, min / distance past it, no quieter past max
     bool loop = false;      // plays on, for as long as Move speaks for it (kHold)
     float from = 0;         // where in the sample it starts, 0 to 1

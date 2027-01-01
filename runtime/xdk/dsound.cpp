@@ -4247,7 +4247,7 @@ uint32_t Play(std::shared_ptr<const Sample> sample, const Shot& shot) {
     std::memcpy(v.p, shot.pos, sizeof v.p);
     v.min_dist = shot.min_distance;
     v.max_dist = shot.max_distance;
-    v.host_gain = shot.loop ? 1.0f : std::max(shot.volume, 1.0f);
+    v.host_gain = shot.loop ? shot.gain : std::max(shot.volume, 1.0f);
     v.looping = shot.loop;
     v.volume_mb = shot.volume > 0 ? LevelOf(shot.volume) : kSilent;
     // the crosstalk pairs in the library's order, the left ear's two and then the right's: in the bins' own order the
