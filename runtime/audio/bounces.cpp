@@ -137,6 +137,74 @@ struct Place {
     int bounce;       // 0 for the first
 };
 
+// directions as even over the sphere as so few can be, and the nearest to one
+const std::array<Vec, kSides>& Sides() {
+    static const std::array<Vec, kSides> sides = [] {
+        std::array<Vec, kSides> s;
+        for (size_t i = 0; i < kSides; i++) {
+            float y = 1 - 2 * (float(i) + 0.5f) / kSides, flat = std::sqrt(1 - y * y), turn = float(i) * 2.39996323f;
+            s[i] = {flat * std::cos(turn), y, flat * std::sin(turn)};
+        }
+        return s;
+    }();
+    return sides;
+}
+size_t SideOf(const Vec& along) {
+    size_t best = 0;
+    float most = -2;
+    for (size_t i = 0; i < kSides; i++)
+        if (float d = Dot(along, Sides()[i]); d > most) most = d, best = i;
+    return best;
+}
+
+void Bounced::Toward(const Bounced& one, float share) {
+    for (size_t b = 0; b < 3; b++) energy[b] += (one.energy[b] - energy[b]) * share;
+    for (size_t i = 0; i < kSides; i++) {
+        Side& to = sides[i];
+        const Side& s = one.sides[i];
+        for (size_t b = 0; b < 3; b++) {
+            to.energy[b] += (s.energy[b] - to.energy[b]) * share;
+            to.from[b] += (s.from[b] - to.from[b]) * share;
+        }
+        to.travelled += (s.travelled - to.travelled) * share;
+    }
+}
+
+constexpr float kTogether = 0.70710678f;  // 45 degrees: sides this near the strongest are heard as one with it
+constexpr float kLeast = 0.06f;           // of all the energy: an arrival with less is left to the others
+size_t Arrivals(const Bounced& bounced, std::array<Arrival, kArrivals>& out) {
+    bool used[kSides] = {};
+    size_t n = 0;
+    float whole = 0, got[3] = {};
+    for (const Side& s : bounced.sides) whole += s.energy[1];
+    while (n < kArrivals) {
+        size_t best = kSides;
+        for (size_t i = 0; i < kSides; i++)
+            if (!used[i] && bounced.sides[i].energy[1] > 0 && (best == kSides || bounced.sides[i].energy[1] > bounced.sides[best].energy[1]))
+                best = i;
+        if (best == kSides) break;
+        Vec middle = Unit(bounced.sides[best].from), from{};
+        Arrival a;
+        for (size_t i = 0; i < kSides; i++) {
+            const Side& s = bounced.sides[i];
+            if (used[i] || s.energy[1] <= 0 || (i != best && Dot(Unit(s.from), middle) < kTogether)) continue;
+            used[i] = true;
+            for (size_t b = 0; b < 3; b++) a.energy[b] += s.energy[b];
+            from = Add(from, s.from);
+            a.travelled += s.travelled;
+        }
+        if (n && a.energy[1] < kLeast * whole) break;
+        a.travelled /= a.energy[1];
+        a.from = Unit(from);
+        for (size_t b = 0; b < 3; b++) got[b] += a.energy[b];
+        out[n++] = a;
+    }
+    for (size_t k = 0; k < n; k++)
+        for (size_t b = 0; b < 3; b++)
+            if (got[b] > 0) out[k].energy[b] *= bounced.energy[b] / got[b];
+    return n;
+}
+
 Bounced Trace(const Level& level, const Vec& ear, const Vec& sound, float size, uint32_t& random) {
     Bounced out;
     if (level.Empty()) return out;
@@ -181,9 +249,16 @@ Bounced Trace(const Level& level, const Vec& ear, const Vec& sound, float size, 
             from = p.at;
         }
     }
-    auto hear = [&](const Vec& along, float part, const float* one, const float* two) {
-        for (int b = 0; b < 3; b++) out.energy[b] += part * one[b] * (two ? two[b] : 1.0f);
-        out.from = Add(out.from, along, part * one[1] * (two ? two[1] : 1.0f));
+    auto hear = [&](const Vec& along, float part, const float* one, const float* two, float travelled) {
+        Side& side = out.sides[SideOf(along)];
+        float brings[3];
+        for (int b = 0; b < 3; b++) {
+            brings[b] = part * one[b] * (two ? two[b] : 1.0f);
+            out.energy[b] += brings[b];
+            side.energy[b] += brings[b];
+        }
+        side.from = Add(side.from, along, brings[1]);
+        side.travelled += travelled * brings[1];
     };
     // one bounce, found from either end: half of each
     for (const Place& p : places) {
@@ -193,7 +268,7 @@ Bounced Trace(const Level& level, const Vec& ear, const Vec& sound, float size, 
         if (facing <= 0 || p.travelled + r > most || !level.Clear(p.at, ear, kAtPoint, kOnWall)) continue;
         r = std::max(r, kClosest);
         Vec back = Unit(to);
-        hear({-back[0], -back[1], -back[2]}, 0.5f * 4 / kRays * facing * straight * straight / (r * r), p.kept, nullptr);
+        hear({-back[0], -back[1], -back[2]}, 0.5f * 4 / kRays * facing * straight * straight / (r * r), p.kept, nullptr, p.travelled + r);
     }
     turned = next(), raised = next();
     for (int i = 0; i < kRays; i++) {
@@ -204,7 +279,7 @@ Bounced Trace(const Level& level, const Vec& ear, const Vec& sound, float size, 
         float r = Length(to), facing = Dot(p.face, Unit(to));
         if (facing > 0 && p.travelled + r < most && level.Clear(p.at, sound, kAtPoint, kOnWall)) {
             r = std::max(r, kClosest);
-            hear(along, 0.5f * 4 / kRays * facing * straight * straight / (r * r), p.kept, nullptr);
+            hear(along, 0.5f * 4 / kRays * facing * straight * straight / (r * r), p.kept, nullptr, p.travelled + r);
         }
         if (places.empty()) continue;
         for (int join = 0; join < kJoined; join++) {
@@ -216,7 +291,8 @@ Bounced Trace(const Level& level, const Vec& ear, const Vec& sound, float size, 
             float leaving = -Dot(q.face, unit);
             if (facing <= 0 || leaving <= 0 || p.travelled + r + q.travelled > most || !level.Clear(p.at, q.at, kAtPoint, kAtPoint)) continue;
             r = std::max(r, kClosest);
-            hear(along, 16.0f / kRays / kRays * float(places.size()) / kJoined * facing * leaving * straight * straight / (r * r), p.kept, q.kept);
+            hear(along, 16.0f / kRays / kRays * float(places.size()) / kJoined * facing * leaving * straight * straight / (r * r), p.kept, q.kept,
+                 p.travelled + r + q.travelled);
         }
     }
     return out;

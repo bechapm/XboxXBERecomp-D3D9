@@ -60,7 +60,7 @@ static_assert(sizeof(Material) == sizeof(IPLMaterial), "Material is IPLMaterial"
 
 constexpr auto kStep = std::chrono::milliseconds(15);  // a run of the rays, about once a frame
 constexpr int64_t kStaleMs = 1000;                     // a sound not mixed for this long is let go
-constexpr float kNear = 2.0f;                          // metres: a sound this close to the listener is never blocked,
+constexpr float kNear = 2.0f, kNearAside = 1.0f;                          // metres: a sound this close to the listener is never blocked,
                                                        // the listener's own steps and shots among them
 // metres: a sound is a ball, partly hidden behind an edge, so a sound by a doorway or round a corner fades in rather
 // than switching, the nearest thing to sound bending round an edge before paths through doorways (raised from 0.3 on
@@ -71,16 +71,20 @@ constexpr int kSamples = 32;                           // points in that ball
 constexpr int kSurfaces = 3;                           // walls between counted for transmission
 // A blocked sound keeps only what its walls pass: one thin wall (a face of concrete, wood or glass) leaves a dull sound,
 // a thick wall (two faces) or two walls next to nothing, and a sound with an opening near it is heard through the
-// opening (Way). There was a floor under it, the least of each band any blocked sound kept (-6, -10.5 and -16.5 dB),
+// opening (Ways). There was a floor under it, the least of each band any blocked sound kept (-6, -10.5 and -16.5 dB),
 // and with it a person was heard walking outside a closed brick building (player report, 11 Nov 2026). Under kSilent, nothing
 constexpr float kSilent = 0.003f;  // -50 dB
 constexpr float kFollow = 0.3f;  // each mix block moves this much of the way to the latest result, about 30 ms
 // Steam Audio's transmission is a wall's own (a wood wall passes 1.4% of the middle band, concrete 0.2%), and all of
 // it was under the floor there was: a listening check found a wood wall and a concrete one heard alike (31% and 30%,
-// 10 Nov 2026). Raised to this power a face of wood keeps 18%, glass 29%, concrete 8%, and two faces of concrete 0.7%
-constexpr float kThin = 0.4f;
+// 10 Nov 2026). Raised to this power a face of wood keeps 5%, glass 11%, concrete 1.3%. At 0.4 (18, 29 and 8%) a sound in
+// the next room was heard from where it is through the wall, and, first and as loud as its bounces, drew them to the
+// same place (a player's report, 31 Dec 2026); its deep part still comes through (xdk/dsound.cpp, Muffled)
+constexpr float kThin = 0.7f;
 constexpr int64_t kYoung = 120;  // milliseconds
 constexpr float kWayFollow = 0.15f;  // a way's place and level follow the latest result more slowly: ways switch
+constexpr float kSameWay = 0.64f;    // 50 degrees: a surface this near a way's direction is the same way, moved
+constexpr float kSpeedOfSound = 343;
 
 int64_t NowMs() {
     using namespace std::chrono;
@@ -94,14 +98,17 @@ struct Sound {
     int64_t seen = 0;
     float target[3] = {1, 1, 1};  // the rays' last result
     float heard[3] = {1, 1, 1};   // what the mixer was given, following target
-    // its bounces (Way): where most of them reach the listener from, in the level, as far off as the sound, and how much of
-    // each band it brings; then what the mixer was given, following those
-    bool way = false;
-    float way_from[3] = {};
-    float way_gain[3] = {};
-    bool way_placed = false;
-    float way_at[3] = {};
-    float way_heard[3] = {};
+    // its bounces (Ways): the surfaces they reach the listener from, each its direction in the level, how much of each
+    // band it brings and how much later than the first; then what the mixer was given, following those. One keeps its
+    // place while a surface near its direction goes on bringing some, and fades out where it is when none does
+    struct Way {
+        float from[3] = {}, gain[3] = {}, later = 0;
+        float at[3] = {}, heard[3] = {};
+        bool Lit() const { return heard[0] > 0 || heard[1] > 0 || heard[2] > 0; }
+    } ways[kWays];
+    bool Bounced() const {  // some surface brings it, by the latest result
+        return std::any_of(ways, ways + kWays, [](const Way& w) { return w.gain[1] > 0; });
+    }
     int64_t began = 0;  // when it was first mixed
 };
 
@@ -1180,7 +1187,9 @@ void Run() {
                 }
                 const Sound& sound = it->second;
                 float d[3] = {sound.pos[0] - listener[0], sound.pos[1] - listener[1], sound.pos[2] - listener[2]};
-                bool beside = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * meters < kNear;
+                // (and no more than kNearAside to any side: a guard behind a thin wall is further)
+                bool beside = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * meters < kNear &&
+                              std::hypot(d[0], d[2]) * meters < kNearAside;
                 jobs.push_back({it->first, {sound.pos[0], sound.pos[1], sound.pos[2]}, beside});
                 ++it;
             }
@@ -1204,7 +1213,7 @@ void Run() {
                 g_room_wake.notify_one();
                 for (auto& [id, sound] : g_sounds) {
                     std::fill(sound.target, sound.target + 3, 1.0f);
-                    sound.way = false;
+                    for (Sound::Way& w : sound.ways) std::fill(w.gain, w.gain + 3, 0.0f);
                 }
             }
         }
@@ -1297,10 +1306,7 @@ void Run() {
                     bounces::Bounced one = bounces::Trace(rays, ear, sound, kRadius, random);
                     t.lots = std::min(t.lots + 1, kLots);
                     float share = 1.0f / float(t.lots);
-                    for (size_t b = 0; b < 3; b++) {
-                        t.mean.energy[b] += (one.energy[b] - t.mean.energy[b]) * share;
-                        t.mean.from[b] += (one.from[b] - t.mean.from[b]) * share;
-                    }
+                    t.mean.Toward(one, share);
                 }
                 t.ear = ear;
                 t.sound = sound;
@@ -1315,7 +1321,7 @@ void Run() {
             auto sound = g_sounds.find(j.id);
             if (sound == g_sounds.end()) continue;
             float* target = sound->second.target;
-            sound->second.way = false;
+            for (Sound::Way& w : sound->second.ways) std::fill(w.gain, w.gain + 3, 0.0f);
             auto it = s.sources.find(j.id);
             if (j.beside || it == s.sources.end()) {
                 std::fill(target, target + 3, 1.0f);
@@ -1332,18 +1338,35 @@ void Run() {
             if (!g_paths || t == traced.end()) continue;
             const bounces::Bounced& mean = t->second.mean;
             float most = std::sqrt(std::max({mean.energy[0], mean.energy[1], mean.energy[2]}));
-            float length = std::sqrt(mean.from[0] * mean.from[0] + mean.from[1] * mean.from[1] + mean.from[2] * mean.from[2]);
-            if (most < kSilent || length <= 0) continue;
-            // heard from where most of it comes from, as far off as the sound is
-            float straight = 0;
-            for (int k = 0; k < 3; k++) straight += (j.pos[k] - listener[k]) * (j.pos[k] - listener[k]);
-            straight = std::sqrt(straight);
-            Sound& so = sound->second;
-            for (int k = 0; k < 3; k++) {
-                so.way_from[k] = listener[k] + mean.from[size_t(k)] / length * straight;
-                so.way_gain[k] = (1 - target[k]) * std::sqrt(mean.energy[k]) * std::min(1.0f, kMostBounced / most);
+            if (most < kSilent) continue;
+            // heard from the surfaces that bring most of it, each after the first by its longer way
+            std::array<bounces::Arrival, bounces::kArrivals> arrivals;
+            size_t n = bounces::Arrivals(mean, arrivals);
+            float first = 1e30f;
+            for (size_t k = 0; k < n; k++) first = std::min(first, arrivals[k].travelled);
+            bool taken_way[kWays] = {};
+            for (size_t k = 0; k < n; k++) {
+                const bounces::Arrival& a = arrivals[k];
+                int best = -1, rest = -1;
+                float nearest = kSameWay, any = -2;
+                for (int w = 0; w < kWays; w++) {
+                    const Sound::Way& way = sound->second.ways[w];
+                    if (taken_way[w]) continue;
+                    float along = way.at[0] * a.from[0] + way.at[1] * a.from[1] + way.at[2] * a.from[2];
+                    if (way.Lit() && along > nearest) nearest = along, best = w;
+                    if (!way.Lit()) along = 2;  // a free one before a lit one of another direction
+                    if (along > any) any = along, rest = w;
+                }
+                if (best < 0) best = rest;
+                if (best < 0) break;
+                taken_way[best] = true;
+                Sound::Way& way = sound->second.ways[best];
+                for (size_t b = 0; b < 3; b++) {
+                    way.from[b] = a.from[b];
+                    way.gain[b] = (1 - target[b]) * std::sqrt(a.energy[b]) * std::min(1.0f, kMostBounced / most);
+                }
+                way.later = std::clamp((a.travelled - first) / kSpeedOfSound, 0.0f, kWayLatest);
             }
-            so.way = true;
             if (tally) tally[1]--, tally[0]++;
         }
         if (g_log && NowMs() - said >= g_log) {
@@ -1363,10 +1386,10 @@ void Run() {
                 LOGR("acoustics: sound %08X given %.2f %.2f %.2f, in the level %.2f %.2f %.2f, mid %.2f", id,
                      sound.raw[0], sound.raw[1], sound.raw[2], sound.pos[0], sound.pos[1], sound.pos[2],
                      sound.target[1]);
-                if (sound.way)
-                    LOGR("acoustics: sound %08X also off the level, from %.2f %.2f %.2f, bands %.2f %.2f %.2f", id,
-                         sound.way_from[0], sound.way_from[1], sound.way_from[2], sound.way_gain[0], sound.way_gain[1],
-                         sound.way_gain[2]);
+                for (const Sound::Way& w : sound.ways)
+                    if (w.gain[1] > 0)
+                        LOGR("acoustics:   off the level from %.2f %.2f %.2f, gains %.2f %.2f %.2f, %.0f ms after the first",
+                             w.from[0], w.from[1], w.from[2], w.gain[0], w.gain[1], w.gain[2], w.later * 1000);
             }
         }
     }
@@ -1449,7 +1472,7 @@ bool Ears(uint32_t sound, uint32_t image, const float d[3], const float* in, flo
     if (!hrtf || !context || frames != kFrame) return false;
     std::lock_guard<std::mutex> lock(g_ears_mutex);
     int64_t now = NowMs();
-    uint64_t id = uint64_t(sound) << 1 | (image & 1);
+    uint64_t id = uint64_t(sound) << 3 | (image & 7);
     Ear& ear = g_ears[id];
     if (!ear.effect) {
         IPLAudioSettings as{48000, IPLint32(kFrame)};
@@ -1544,40 +1567,34 @@ void SetPaths(bool on) {
     g_paths = on;
 }
 
-bool Way(uint32_t id, float pos[3], float gain[3]) {
+bool Ways(uint32_t id, Bounce out[kWays]) {
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_sounds.find(id);
     if (it == g_sounds.end() || !g_on || g_state < 0 || !g_scene) return false;
     Sound& sound = it->second;
-    bool way = sound.way;
     int64_t now = NowMs();
-    float strength = way && Heard(now) ? float(g_strength) : 0.0f;
-    // a sound just begun takes up its way as fast as the walls take it: a shot is mostly over before it would follow
+    float strength = Heard(now) ? float(g_strength) : 0.0f;
+    // a sound just begun takes up its ways as fast as the walls take it: a shot is mostly over before it would follow
     float follow = now - sound.began < kYoung ? kFollow : kWayFollow;
-    if (way) {
-        // where it comes from follows the latest result too: one that switches walls swings across
-        for (int k = 0; k < 3; k++) {
-            if (!sound.way_placed) sound.way_at[k] = sound.way_from[k];
-            sound.way_at[k] += (sound.way_from[k] - sound.way_at[k]) * follow;
-        }
-        sound.way_placed = true;
-    }
     bool any = false;
-    for (int b = 0; b < 3; b++) {
-        float want = way ? std::min(1.0f, 2 * strength) * sound.way_gain[b] : 0.0f;  // whole from half strength
-        sound.way_heard[b] += (want - sound.way_heard[b]) * follow;
-        if (sound.way_heard[b] < 1e-4f) sound.way_heard[b] = 0;
-        gain[b] = sound.way_heard[b];
-        any = any || gain[b] > 0;
+    for (int w = 0; w < kWays; w++) {
+        Sound::Way& way = sound.ways[w];
+        bool brings = way.gain[0] > 0 || way.gain[1] > 0 || way.gain[2] > 0, lit = way.Lit();
+        if (brings)
+            for (int k = 0; k < 3; k++) way.at[k] = lit ? way.at[k] + (way.from[k] - way.at[k]) * follow : way.from[k];
+        for (int b = 0; b < 3; b++) {
+            float want = std::min(1.0f, 2 * strength) * way.gain[b];  // whole from half strength
+            way.heard[b] += (want - way.heard[b]) * follow;
+            if (way.heard[b] < 1e-4f) way.heard[b] = 0;
+            out[w].gain[b] = way.heard[b];
+        }
+        any = any || way.Lit();
+        out[w].later = way.later;
+        // the level's direction taken back into the sounds' space
+        for (int i = 0; i < 3; i++)
+            out[w].toward[i] = way.at[0] * g_axes[i * 3] + way.at[1] * g_axes[i * 3 + 1] + way.at[2] * g_axes[i * 3 + 2];
     }
-    if (!any) {
-        sound.way_placed = false;
-        return false;
-    }
-    // the level's point taken back into the sounds' space, as TestSound does
-    float d[3] = {sound.way_at[0] - g_origin[0], sound.way_at[1] - g_origin[1], sound.way_at[2] - g_origin[2]};
-    for (int i = 0; i < 3; i++) pos[i] = d[0] * g_axes[i * 3] + d[1] * g_axes[i * 3 + 1] + d[2] * g_axes[i * 3 + 2];
-    return true;
+    return any;
 }
 
 void SetRoom(bool on, float level) {
@@ -1789,8 +1806,8 @@ void Forget(uint32_t id) {
         g_voice_at.erase(id);
     }
     std::lock_guard<std::mutex> lock(g_ears_mutex);
-    for (uint64_t image = 0; image < 2; image++) {
-        auto ear = g_ears.find(uint64_t(id) << 1 | image);
+    for (uint64_t image = 0; image <= kWays; image++) {
+        auto ear = g_ears.find(uint64_t(id) << 3 | image);
         if (ear == g_ears.end()) continue;
         g_ipl.iplBinauralEffectRelease(&ear->second.effect);
         g_ears.erase(ear);
@@ -1969,12 +1986,12 @@ Status Now() {
         if (now - sound.seen > 200) continue;
         if (id == kTestSound) {
             st.test = sound.heard[1];
-            st.test_way = sound.way;
+            st.test_way = sound.Bounced();
             continue;
         }
         st.sounds++;
         st.blocked += sound.target[1] < 0.5f;
-        st.ways += sound.way;
+        st.ways += sound.Bounced();
     }
     return st;
 }
