@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace input {
 
@@ -26,6 +27,28 @@ void Rumble(int port, uint16_t left, uint16_t right);
 // the controls: the settings file's [controls] (toml::table, or null) over GameInfo::controls over the built-in keys
 void LoadControls(const void* table);
 void SaveControls(void* table);  // every control, as the settings file has them
+// one control's keys and mouse buttons, for a game's own key bindings page (docs/controls.md, "A game's own page"). A
+// source is a Windows virtual key, or kMouseSource and on: left, right, middle, x1, x2, wheel up, wheel down. Any thread
+inline constexpr int kMouseSource = 0x100, kWheelSource = 0x105;
+std::vector<int> Bindings(const char* control);
+std::vector<int> DefaultBindings(const char* control);  // with nothing from the settings file
+void SetBindings(const char* control, const std::vector<int>& sources);  // at once; app::Save keeps it
+uint32_t ControlsVersion();                // goes up with each change, for text made from the bindings
+std::string SourceLabel(int source);       // as the keyboard calls it, "Left Mouse", "Wheel Up"; "" for none
+std::string SourceText(int source);        // as the settings file has it, "key:E"
+int SourceOf(const std::string& text);     // the reverse, 0 when it names nothing
+// "press a key": from Begin to End no key, mouse button or wheel reaches the controls or the pointer, and the first one
+// pressed in the game's window is the capture's. What is down at the end stays off the controls until it is let go
+void CaptureBegin();
+int CaptureRead();  // the source pressed, 0 while there is none
+void CaptureEnd();
+bool Capturing();
+// a menu is up: the keyboard has the game's default controls in place of the player's, so its keys move in the menus
+// whatever they are bound to in play. A key held as this changes, and bound differently, is off until it is let go
+void MenuControls(bool on);
+// whether a key or mouse button is down, for a game that reads one itself: in front, and not taken by an overlay, the
+// pointer or a capture. The wheel is never held
+bool SourceHeld(int source);
 // what the keyboard and mouse alone held at controller 1's last poll: GameInfo::pad tells a key from the pad's button
 Pad KeyboardMouse();
 // direct mouse aim: under mouse_look the game takes the mouse's movement itself, in counts, and the right stick gets
