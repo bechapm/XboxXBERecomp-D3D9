@@ -37,11 +37,30 @@ private:
 };
 
 // what one lot of paths found of the sound: its energy off the surfaces next to its energy straight and unblocked, by
-// band, and the directions it comes from, each as long as its share. Lots are averaged; `random` goes from one to the next
-struct Bounced {
+// band, in all and by the side it reaches the listener from (kSides directions spread over the sphere). A side's `from`
+// is its directions added up, each as long as its share of the middle band, and `travelled` the paths' lengths by the
+// same shares. Lots are averaged (Toward); `random` goes from one to the next
+constexpr size_t kSides = 24;
+struct Side {
     float energy[3]{};
     Vec from{};
+    float travelled = 0;
 };
+struct Bounced {
+    float energy[3]{};
+    std::array<Side, kSides> sides{};
+    void Toward(const Bounced& one, float share);
+};
+// The surfaces it is heard from: the sides next to one another put together, the strongest kArrivals of them, which share
+// what the weaker ones had. One direction for all of it was wrong: the mean of the surfaces on both sides of the listener
+// is neither, and mostly the wall the sound is behind (a player's report, 31 Dec 2026)
+constexpr size_t kArrivals = 4;
+struct Arrival {
+    Vec from{};       // a unit direction from the listener
+    float energy[3]{};
+    float travelled = 0;  // metres
+};
+size_t Arrivals(const Bounced& bounced, std::array<Arrival, kArrivals>& out);
 Bounced Trace(const Level& level, const Vec& ear, const Vec& sound, float size, uint32_t& random);
 
 }  // namespace audio::bounces

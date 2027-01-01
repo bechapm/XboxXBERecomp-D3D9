@@ -101,6 +101,10 @@ int main(int argc, char** argv) {
     double looked = 0, longest = 0;
     int looks = 0, in_sight = 0, offs = 0;
     double off = 0;
+    // where it is heard from: as one direction, the mean of all, and by its strongest arrival, how often that is within 30
+    // degrees of the sound itself, through what hides it; and the share of its energy that is
+    int aimed = 0, mean_at = 0, first_at = 0, several = 0;
+    double through = 0;
     uint32_t seed = 1;
     constexpr int kLots = 12;  // paths averaged as the game does when nothing moves
     size_t given = sounds.size();
@@ -139,12 +143,25 @@ int main(int argc, char** argv) {
             float one = 0;
             for (int lot = 0; lot < kLots; lot++) {
                 Bounced b = Trace(level, ear, sound, 0.6f, seed);
-                for (int k = 0; k < 3; k++) sum.energy[k] += b.energy[k] / kLots;
+                sum.Toward(b, 1.0f / float(lot + 1));
                 if (lot < 4) one += b.energy[1] / 4;
             }
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() / kLots;
             looked += ms, longest = std::max(longest, ms), looks++;
             float straight = Apart(ear, sound), keeps = std::sqrt(sum.energy[1]);
+            std::array<Arrival, kArrivals> arrivals;
+            if (size_t n = Arrivals(sum, arrivals); n && keeps > 0.03f) {
+                Vec to, mean{};
+                for (size_t k = 0; k < 3; k++) to[k] = (sound[k] - ear[k]) / Apart(ear, sound);
+                for (const Side& s : sum.sides)
+                    for (size_t k = 0; k < 3; k++) mean[k] += s.from[k];
+                auto toward = [&](const Vec& d) {
+                    return (d[0] * to[0] + d[1] * to[1] + d[2] * to[2]) / std::max(Apart(d, {}), 1e-9f) > 0.8660254f;
+                };
+                aimed++, mean_at += toward(mean), first_at += toward(arrivals[0].from), several += n > 1;
+                for (size_t k = 0; k < n; k++)
+                    if (toward(arrivals[k].from)) through += arrivals[k].energy[1] / sum.energy[1];
+            }
             if (keeps > 0.1f) off += std::fabs(10 * std::log10(std::max(one, 1e-6f) / sum.energy[1])), offs++;
             int k = 4;
             if (length >= 0)
@@ -161,6 +178,10 @@ int main(int argc, char** argv) {
     }
     std::printf("in sight %d, hidden %d, a lot of paths %.2f ms, %.2f at most; four next to twelve, %.1f dB off where it is over -20 dB\n", in_sight, looks,
                 looks ? looked / looks : 0, longest, offs ? off / offs : 0);
+    if (aimed)
+        std::printf("%d heard; within 30 degrees of the sound through what hides it: their one mean direction %d%%, their strongest "
+                    "arrival %d%%, %.0f%% of the energy; more than one arrival %d%%\n", aimed, 100 * mean_at / aimed,
+                    100 * first_at / aimed, 100 * through / aimed, 100 * several / aimed);
     for (int k = 0; k < 5; k++) {
         Tally& t = all[k];
         if (!t.n) continue;
