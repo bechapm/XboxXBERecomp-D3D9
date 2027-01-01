@@ -385,6 +385,7 @@ struct Voice {
     uint32_t owned = 0;  // memory the library made for the buffer
     std::shared_ptr<const audio::sounds::Sample> host;  // a game's own sound (audio/sounds.h): read from it, not from data
     float host_gain = 1;                                // what its volume has over full
+    uint32_t host_unsaid = 0;                           // a loop's blocks since sounds::Move last spoke for it
     bool playing = false, looping = false, paused = false;
     bool sync = false;  // held until IDirectSound_SynchPlayback
     bool mix_in = false;  // DSBCAPS_MIXIN: plays the sounds sent into it
@@ -1824,7 +1825,8 @@ void MixOwnPlaces(float* bins, uint32_t frames) {
 }
 
 // A game's own sounds (audio/sounds.h) are voices like the title's, under ids no guest object has. One that has played
-// to its end, or was stopped, is let go here
+// to its end, or was stopped, is let go here; so is a loop nobody has spoken for (sounds::kHold), once it has faded
+constexpr int32_t kHostFade = 600, kHostSilent = -6400;  // mB a block, and where it has gone
 constexpr uint32_t kHostFirst = 0xFE000000u, kHostCount = 0x01000000u;
 bool HostId(uint32_t obj) { return obj - kHostFirst < kHostCount; }
 uint32_t g_host_next = 0, g_host_voices = 0;
@@ -1832,7 +1834,13 @@ uint32_t g_host_next = 0, g_host_voices = 0;
 void EndHostVoices() {
     if (!g_host_voices) return;
     for (auto it = g_voices.begin(); it != g_voices.end();) {
-        if (!it->second.host || it->second.playing) {
+        Voice& v = it->second;
+        if (v.host && v.looping && ++v.host_unsaid * kBlock * 1000 / audio::kRate > audio::sounds::kHold) {
+            v.volume_mb -= kHostFade;
+            if (v.volume_mb <= kHostSilent) v.playing = false;
+            else Apply(v, 0);
+        }
+        if (!v.host || v.playing) {
             ++it;
             continue;
         }
@@ -4239,7 +4247,8 @@ uint32_t Play(std::shared_ptr<const Sample> sample, const Shot& shot) {
     std::memcpy(v.p, shot.pos, sizeof v.p);
     v.min_dist = shot.min_distance;
     v.max_dist = shot.max_distance;
-    v.host_gain = std::max(shot.volume, 1.0f);
+    v.host_gain = shot.loop ? 1.0f : std::max(shot.volume, 1.0f);
+    v.looping = shot.loop;
     v.volume_mb = shot.volume > 0 ? LevelOf(shot.volume) : kSilent;
     // the crosstalk pairs in the library's order, the left ear's two and then the right's: in the bins' own order the
     // right ear played at the back pair's level, silent on a stereo console
@@ -4248,9 +4257,25 @@ uint32_t Play(std::shared_ptr<const Sample> sample, const Shot& shot) {
     v.nbins = 4;
     std::copy_n(kEarBins, v.nbins, v.bin);
     StartSound(v);
+    v.pos = std::floor(double(v.host->pcm.size()) * std::clamp(shot.from, 0.0f, 0.999f));
     v.playing = true;
     g_host_voices++;
     return obj;
+}
+
+bool Move(uint32_t id, const float pos[3], float volume, float pitch) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!HostId(id)) return false;
+    auto it = g_voices.find(id);
+    if (it == g_voices.end() || !it->second.host || !it->second.playing) return false;
+    Voice& v = it->second;
+    std::memcpy(v.p, pos, sizeof v.p);
+    v.volume_mb = volume > 0 ? LevelOf(volume) : kSilent;
+    if (!v.looping) v.host_gain = std::max(volume, 1.0f);
+    v.pitch = FrequencyToPitch(uint32_t(std::clamp(double(v.host->rate) * pitch, 100.0, 384000.0)));
+    v.host_unsaid = 0;
+    ::Move(v, 0);
+    return true;
 }
 
 void Stop(uint32_t id) {
