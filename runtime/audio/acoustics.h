@@ -86,7 +86,7 @@ bool Headphones();  // on, and the head is ready
 // The mixer, a block of a mono sound (480 frames at 48 kHz) that is `d` from the listener in the listener's own space (x
 // right, y up, z ahead, the game's units): its left and right ear. Within half a metre it moves into the head, heard
 // less and less from a direction, as a player's own gun is. `image` tells a sound's hearings apart: 0 the sound itself, 1
-// its bounces (Way). false: no head, and the mixer places it as it always has
+// to kWays its bounces (Ways). false: no head, and the mixer places it as it always has
 bool Ears(uint32_t sound, uint32_t image, const float d[3], const float* in, float* left, float* right, uint32_t frames);
 
 // The mixer, for a 3D sound at `pos` heard at `listener` (the game's units): its gain in the low, middle and high band,
@@ -96,14 +96,22 @@ bool Gains(uint32_t sound, const float pos[3], const float listener[3], float ou
 void Forget(uint32_t sound);  // the sound is gone
 
 // The bounces. What the walls take from a sound is heard again off the level's surfaces, traced for each hidden sound along
-// paths that lose at every bounce what the surface absorbs (audio/bounces.h). It comes from where most of it does, never as
-// loud as the sound unblocked. On with the acoustics unless switched off (the settings file's acoustics_paths;
-// XBE_ACOUSTICS_PATHS 0 or 1 overrides)
+// paths that lose at every bounce what the surface absorbs (audio/bounces.h). It comes from the surfaces that bring most
+// of it, each from its own direction and in its own time, never as loud together as the sound unblocked. On with the
+// acoustics unless switched off (the settings file's acoustics_paths; XBE_ACOUSTICS_PATHS 0 or 1 overrides)
 void SetPaths(bool on);
-// The mixer, for a mono 3D sound it has asked Gains about: where most of the sound's bounces come from, in the
-// space its position was given in and as far off as the sound, and how much of each band arrives that way next
-// to what a sound that far off in the open would give (nothing while the sound is in plain view). false: no way
-bool Way(uint32_t sound, float pos[3], float gain[3]);
+// The mixer, for a mono 3D sound it has asked Gains about: the directions its bounces come from, in the space its
+// position was given in, how much of each band arrives each way next to what the sound would give in the open
+// (nothing while it is in plain view), and how many seconds after the first. A direction keeps its place in `out` for as
+// long as it is heard. false: no way
+constexpr int kWays = 6;
+constexpr float kWayLatest = 0.06f;  // seconds
+struct Bounce {
+    float toward[3];
+    float gain[3];
+    float later;
+};
+bool Ways(uint32_t sound, Bounce out[kWays]);
 
 // The room. Every mono 3D sound is also heard as the room round the listener answers it: its echoes off the level's own
 // surfaces, each from where it comes, and the reverberation after them, as long and as bright as the room is large and

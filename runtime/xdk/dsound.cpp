@@ -308,11 +308,25 @@ struct Shown {
     VoiceData data3d;
 };
 
-// A mono 3D sound's second hearing, off the level's surfaces (audio/acoustics.h, Way): the last block's level in each
-// band, and the two low passes that split the sound into them
+// A mono 3D sound's other hearings, off the level's surfaces (audio/acoustics.h, Ways): the sound's last kPast samples,
+// and of each way the last block's level in each band, the two low passes that split the sound into them and how many
+// samples late it is
+constexpr uint32_t kPast = 4096;
 struct Detour {
-    float band[3] = {0, 0, 0};
-    float split[2] = {};
+    struct Side {
+        float band[3] = {0, 0, 0};
+        float split[2] = {};
+        float later = 0;
+        bool Lit() const { return band[0] != 0 || band[1] != 0 || band[2] != 0; }
+    } sides[audio::acoustics::kWays];
+    std::vector<float> past;
+    uint32_t at = 0, block = 0;  // where the next block goes, and the block last kept
+    bool Lit() const { return std::any_of(std::begin(sides), std::end(sides), [](const Side& s) { return s.Lit(); }); }
+    float Low() const {  // what the ways together bring of the low band
+        float sum = 0;
+        for (const Side& s : sides) sum += s.band[0] * s.band[0];
+        return std::sqrt(sum);
+    }
 };
 
 // A sound heard through the level (audio/acoustics.h). The acoustics take kBlock samples at once, so what the mixer's
@@ -347,7 +361,8 @@ struct Heard {
     bool through = false, filter = false, wants_head = false, has_way = false, detour = false;
     bool held = false;  // its ears are mixed after the block
     float to[3] = {1, 1, 1}, step[3] = {};
-    float way_from[3] = {}, way_gain[3] = {};
+    audio::acoustics::Bounce ways[audio::acoustics::kWays] = {};
+    float spare = 1;  // what the ways leave of the low band (Muffled)
     float kept = 1;
     float d[3] = {};              // from the listener, in the listener's own space: right, up, ahead
     float att = 1, front = 1;     // its distance's level, and the share of that its ears play
@@ -370,6 +385,7 @@ struct Voice {
     uint32_t owned = 0;  // memory the library made for the buffer
     std::shared_ptr<const audio::sounds::Sample> host;  // a game's own sound (audio/sounds.h): read from it, not from data
     float host_gain = 1;                                // what its volume has over full
+    uint32_t host_unsaid = 0;                           // a loop's blocks since sounds::Move last spoke for it
     bool playing = false, looping = false, paused = false;
     bool sync = false;  // held until IDirectSound_SynchPlayback
     bool mix_in = false;  // DSBCAPS_MIXIN: plays the sounds sent into it
@@ -1355,45 +1371,70 @@ void AddAnswer(Duck& duck, const float* left, const float* right, float* out, ui
     duck.gain = to;
 }
 
-// A mono 3D sound heard a second time, off the level's surfaces: `dry` (the sound before the walls dulled it) comes
-// from where the way reaches the listener, at `level` times the bands the way leaves, the level of a sound as far off as
-// the way is long next to the sound's own. Added to its two ears, which the head's filter makes on headphones and a pan
-// otherwise. `gain` is zero once the way is gone: the block fades it out
-void MixDetour(Detour& way, uint32_t sound, const float from[3], const float gain[3], float level, const float* dry,
-               float* out_left, float* out_right, uint32_t frames) {
-    static std::vector<float> ear[2];  // the output thread alone renders
-    std::vector<float>& mono = g_way_mono;
+// keeps a block of a sound, before the walls dulled it, for the ways that bring it late
+void KeepPast(Detour& way, const float* dry, uint32_t frames) {
+    if (way.past.empty() || g_block.id - way.block != 1) way.past.assign(kPast, 0.0f);
+    way.block = g_block.id;
+    for (uint32_t i = 0; i < frames; i++) way.past[(way.at + i) % kPast] = dry[i];
+    way.at = (way.at + frames) % kPast;
+}
+
+// A mono 3D sound heard again off the level's surfaces: the block last kept (KeepPast) comes from each way's direction,
+// as late as that way is, at `level` times the bands it brings, the level of a sound as far off in the open next to the
+// sound's own. Added to its two ears, which the head's filter makes on headphones and a pan otherwise; g_way_mono gets
+// all of them as one, for the room. A way's gain is zero once it is gone: the block fades it out
+constexpr float kWayOff = 100;  // units: far enough off that the head's filter places it whole
+constexpr float kWaySlide = 0.004f;  // samples a sample: a way growing longer or shorter bends the pitch no more than this
+void MixDetour(Detour& way, uint32_t sound, const audio::acoustics::Bounce* ways, float level, float* out_left,
+               float* out_right, uint32_t frames) {
+    static std::vector<float> ear[2], mono;  // the output thread alone renders
+    g_way_mono.assign(frames, 0.0f);
     mono.resize(frames);
-    float band[3], step[3];
-    for (int b = 0; b < 3; b++) {
-        band[b] = way.band[b];
-        float to = std::isfinite(level) ? gain[b] * level : 0.0f;
-        step[b] = (to - band[b]) / float(frames);
-        way.band[b] = to;
-    }
-    for (uint32_t i = 0; i < frames; i++) {
-        for (int b = 0; b < 3; b++) band[b] += step[b];
-        mono[i] = Through(dry[i], way.split, band);
-    }
+    for (std::vector<float>& e : ear) e.resize(frames);
     float right[3] = {g_top[1] * g_front[2] - g_top[2] * g_front[1], g_top[2] * g_front[0] - g_top[0] * g_front[2],
                       g_top[0] * g_front[1] - g_top[1] * g_front[0]};
-    float d[3] = {from[0] - g_listener[0], from[1] - g_listener[1], from[2] - g_listener[2]};
-    float local[3] = {Dot(d, right), Dot(d, g_top), Dot(d, g_front)};
-    ear[0].resize(frames);
-    ear[1].resize(frames);
-    if (!audio::acoustics::Headphones() ||
-        !audio::acoustics::Ears(sound, 1, local, mono.data(), ear[0].data(), ear[1].data(), frames)) {
-        // no head: by level, both ears whole straight ahead as a sound's own ears are
-        float pan = std::sin(Azimuth(d, g_front, right) * 3.14159265f / 180);  // -1 left, 1 right
-        float left = 1.41421356f * std::cos((pan + 1) * 0.78539816f), rightg = 1.41421356f * std::sin((pan + 1) * 0.78539816f);
-        for (uint32_t i = 0; i < frames; i++) {
-            ear[0][i] = mono[i] * left;
-            ear[1][i] = mono[i] * rightg;
+    for (int w = 0; w < audio::acoustics::kWays; w++) {
+        Detour::Side& side = way.sides[w];
+        float band[3], step[3], most = 0;
+        for (int b = 0; b < 3; b++) {
+            band[b] = side.band[b];
+            float to = std::isfinite(level) ? ways[w].gain[b] * level : 0.0f;
+            step[b] = (to - band[b]) / float(frames);
+            most = std::max({most, band[b], to});
+            side.band[b] = to;
         }
-    }
-    for (uint32_t i = 0; i < frames; i++) {
-        out_left[i] += ear[0][i];
-        out_right[i] += ear[1][i];
+        float want = std::clamp(ways[w].later * audio::kRate, 0.0f, float(kPast - frames - 2));
+        if (most == 0) {
+            side.later = want;
+            continue;
+        }
+        float slide = std::clamp((want - side.later) / float(frames), -kWaySlide, kWaySlide);
+        for (uint32_t i = 0; i < frames; i++) {
+            for (int b = 0; b < 3; b++) band[b] += step[b];
+            side.later += slide;
+            uint32_t whole = uint32_t(side.later);
+            float part = side.later - float(whole);
+            uint32_t at = way.at + 2 * kPast - frames + i - whole;
+            float x = way.past[at % kPast] * (1 - part) + way.past[(at - 1) % kPast] * part;
+            mono[i] = Through(x, side.split, band);
+            g_way_mono[i] += mono[i];
+        }
+        const float* d = ways[w].toward;
+        float local[3] = {Dot(d, right) * kWayOff, Dot(d, g_top) * kWayOff, Dot(d, g_front) * kWayOff};
+        if (!audio::acoustics::Headphones() ||
+            !audio::acoustics::Ears(sound, uint32_t(1 + w), local, mono.data(), ear[0].data(), ear[1].data(), frames)) {
+            // no head: by level, both ears whole straight ahead as a sound's own ears are
+            float pan = std::sin(Azimuth(d, g_front, right) * 3.14159265f / 180);  // -1 left, 1 right
+            float left = 1.41421356f * std::cos((pan + 1) * 0.78539816f), rightg = 1.41421356f * std::sin((pan + 1) * 0.78539816f);
+            for (uint32_t i = 0; i < frames; i++) {
+                ear[0][i] = mono[i] * left;
+                ear[1][i] = mono[i] * rightg;
+            }
+        }
+        for (uint32_t i = 0; i < frames; i++) {
+            out_left[i] += ear[0][i];
+            out_right[i] += ear[1][i];
+        }
     }
 }
 
@@ -1429,8 +1470,9 @@ bool BeginHeard(Voice& v, const Place& at) {
     // headphones: the two ears come from a head's filter for the sound's direction, in place of the title's own
     h.wants_head = h.placed && audio::acoustics::Headphones();
     // its bounces off the level, a second hearing of the sound as it was before they dulled it
-    h.has_way = h.through && audio::acoustics::Way(v.obj, h.way_from, h.way_gain);
-    h.detour = h.has_way || h.way.band[0] != 0 || h.way.band[1] != 0 || h.way.band[2] != 0;
+    h.has_way = h.through && audio::acoustics::Ways(v.obj, h.ways);
+    h.detour = h.has_way || h.way.Lit();
+    h.spare = 1 - h.way.Low();
     h.held = h.wants_head || h.head || h.detour;
     for (std::vector<float>& ear : h.ears) ear.assign(h.held ? kBlock : 0, 0.0f);
     // a placed sound known to end in a recorded echo loses some of it while the room answers it (TailGain)
@@ -1526,7 +1568,7 @@ void MixVoice(Voice& v, float* bins) {
             heard->dry[n] = row[0];
             if (heard->filter) {
                 for (int b = 0; b < 3; b++) heard->band[b] += heard->step[b];
-                row[0] = Muffled(row[0], heard->split, heard->band, 1 - heard->way.band[0]);
+                row[0] = Muffled(row[0], heard->split, heard->band, heard->spare);
             }
             for (uint32_t c = 0; c < (ears ? 1 : channels); c++) heard->sound[n] += row[c];
             heard->envelopes[n] = envelope + (at.envelope - envelope) * part;
@@ -1560,6 +1602,7 @@ void MixVoice(Voice& v, float* bins) {
 // level it is kept for
 void FinishHeard(Voice& v, float* bins) {
     Heard& h = v.heard;
+    if (h.through || h.detour) KeepPast(h.way, h.dry.data(), kBlock);
     if (h.got && h.held) {
         static std::vector<float> made[2];  // the output thread alone renders
         for (std::vector<float>& ear : made) ear.resize(kBlock);
@@ -1578,10 +1621,9 @@ void FinishHeard(Voice& v, float* bins) {
         }
         if (h.detour) {
             // as loud as the sound would be that far off, next to how loud its levels already make it
-            float d[3] = {h.way_from[0] - g_listener[0], h.way_from[1] - g_listener[1], h.way_from[2] - g_listener[2]};
             float own = h.att * h.front;
-            float level = h.has_way && own > 1e-6f ? Linear(DistanceLevel(v, std::sqrt(Dot(d, d)))) / own : 0.0f;
-            MixDetour(h.way, v.obj, h.way_from, h.way_gain, level, h.dry.data(), h.ears[0].data(), h.ears[1].data(), kBlock);
+            float level = h.has_way && own > 1e-6f ? Linear(DistanceLevel(v, std::sqrt(Dot(h.d, h.d)))) / own : 0.0f;
+            MixDetour(h.way, v.obj, h.ways, level, h.ears[0].data(), h.ears[1].data(), kBlock);
         }
         for (const HeldLane& lane : h.lanes) {
             // the head's filter and the bounces ring on a little past a sound's last step, at its last level
@@ -1658,19 +1700,20 @@ void MixPlaced(Placed& st, uint32_t id, const float pos[3], float within, float 
     for (int b = 0; b < 3; b++) band_step[b] = (walls[b] - st.band[b]) / float(frames);
     static std::vector<float> mono, ear[2], round[2];
     mono.resize(frames);
+    float spare = 1 - st.way.Low();
     for (uint32_t i = 0; i < frames; i++) {
         for (int b = 0; b < 3; b++) st.band[b] += band_step[b];
-        mono[i] = Muffled(dry[i], st.split, st.band, 1 - st.way.band[0]);
+        mono[i] = Muffled(dry[i], st.split, st.band, spare);
     }
     // its bounces, as a voice's: made as two ears at the level of a sound that far off, added below
-    float way_from[3] = {}, way_gain[3] = {0, 0, 0};
-    bool way = audio::acoustics::Way(id, way_from, way_gain);
-    bool detour = way || st.way.band[0] != 0 || st.way.band[1] != 0 || st.way.band[2] != 0;
+    audio::acoustics::Bounce ways[audio::acoustics::kWays] = {};
+    bool way = audio::acoustics::Ways(id, ways);
+    bool detour = way || st.way.Lit();
+    KeepPast(st.way, dry, frames);
     if (detour) {
-        float wd[3] = {way_from[0] - g_listener[0], way_from[1] - g_listener[1], way_from[2] - g_listener[2]};
-        float distant = way ? 0.70710678f * gain * std::min(1.0f, within / std::max(std::sqrt(Dot(wd, wd)), 0.01f)) : 0.0f;
+        float distant = way ? 0.70710678f * att : 0.0f;
         for (std::vector<float>& side : round) side.assign(frames, 0.0f);
-        MixDetour(st.way, id, way_from, way_gain, distant, dry, round[0].data(), round[1].data(), frames);
+        MixDetour(st.way, id, ways, distant, round[0].data(), round[1].data(), frames);
     }
     bool room = audio::acoustics::Room() && g_room_send.size() >= frames;
     // headphones: from its direction through the head's filter, at the level a sound straight ahead is panned to
@@ -1782,7 +1825,8 @@ void MixOwnPlaces(float* bins, uint32_t frames) {
 }
 
 // A game's own sounds (audio/sounds.h) are voices like the title's, under ids no guest object has. One that has played
-// to its end, or was stopped, is let go here
+// to its end, or was stopped, is let go here; so is a loop nobody has spoken for (sounds::kHold), once it has faded
+constexpr int32_t kHostFade = 600, kHostSilent = -6400;  // mB a block, and where it has gone
 constexpr uint32_t kHostFirst = 0xFE000000u, kHostCount = 0x01000000u;
 bool HostId(uint32_t obj) { return obj - kHostFirst < kHostCount; }
 uint32_t g_host_next = 0, g_host_voices = 0;
@@ -1790,7 +1834,13 @@ uint32_t g_host_next = 0, g_host_voices = 0;
 void EndHostVoices() {
     if (!g_host_voices) return;
     for (auto it = g_voices.begin(); it != g_voices.end();) {
-        if (!it->second.host || it->second.playing) {
+        Voice& v = it->second;
+        if (v.host && v.looping && ++v.host_unsaid * kBlock * 1000 / audio::kRate > audio::sounds::kHold) {
+            v.volume_mb -= kHostFade;
+            if (v.volume_mb <= kHostSilent) v.playing = false;
+            else Apply(v, 0);
+        }
+        if (!v.host || v.playing) {
             ++it;
             continue;
         }
@@ -4197,7 +4247,8 @@ uint32_t Play(std::shared_ptr<const Sample> sample, const Shot& shot) {
     std::memcpy(v.p, shot.pos, sizeof v.p);
     v.min_dist = shot.min_distance;
     v.max_dist = shot.max_distance;
-    v.host_gain = std::max(shot.volume, 1.0f);
+    v.host_gain = shot.loop ? shot.gain : std::max(shot.volume, 1.0f);
+    v.looping = shot.loop;
     v.volume_mb = shot.volume > 0 ? LevelOf(shot.volume) : kSilent;
     // the crosstalk pairs in the library's order, the left ear's two and then the right's: in the bins' own order the
     // right ear played at the back pair's level, silent on a stereo console
@@ -4206,9 +4257,25 @@ uint32_t Play(std::shared_ptr<const Sample> sample, const Shot& shot) {
     v.nbins = 4;
     std::copy_n(kEarBins, v.nbins, v.bin);
     StartSound(v);
+    v.pos = std::floor(double(v.host->pcm.size()) * std::clamp(shot.from, 0.0f, 0.999f));
     v.playing = true;
     g_host_voices++;
     return obj;
+}
+
+bool Move(uint32_t id, const float pos[3], float volume, float pitch) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!HostId(id)) return false;
+    auto it = g_voices.find(id);
+    if (it == g_voices.end() || !it->second.host || !it->second.playing) return false;
+    Voice& v = it->second;
+    std::memcpy(v.p, pos, sizeof v.p);
+    v.volume_mb = volume > 0 ? LevelOf(volume) : kSilent;
+    if (!v.looping) v.host_gain = std::max(volume, 1.0f);
+    v.pitch = FrequencyToPitch(uint32_t(std::clamp(double(v.host->rate) * pitch, 100.0, 384000.0)));
+    v.host_unsaid = 0;
+    ::Move(v, 0);
+    return true;
 }
 
 void Stop(uint32_t id) {
